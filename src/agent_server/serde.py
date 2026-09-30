@@ -53,3 +53,7 @@ def dumps(obj: Any) -> str:
 def to_jsonable(obj: Any) -> Any:
     """Round-trip through JSON so the result only contains plain types."""
     return orjson.loads(dumpb(obj))
+
+
+def loads(data: bytes | str) -> Any:
+    return orjson.loads(data)

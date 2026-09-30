@@ -13,11 +13,12 @@ cp .env.example .env   # then set NVIDIA_API_KEY (and optionally LANGSMITH_API_K
 
 ```bash
 docker compose up -d --build
+docker compose up -d --scale api=3 --scale queue=2   # scale out
 ```
 
-- API: http://localhost:8000 (change with `AGENT_SERVER_PORT`)
-- Health check: `GET /ok`
-- Data (threads, checkpoints, long-term memory store) lives in the `pgdata` Docker volume and survives restarts, redeploys and `docker compose down`. It is only deleted by `down -v`.
+- API: http://localhost:8000, served by nginx in front of the `api` replicas (change with `AGENT_SERVER_PORT`)
+- Health check: `GET /ok` (checks Postgres and Redis)
+- Data (threads, runs, checkpoints, long-term memory store) lives in the `pgdata` Docker volume and survives restarts, redeploys and `docker compose down`. It is only deleted by `down -v`. Redis holds nothing that needs a backup.
 
 For anything that isn't local, set `AGENT_SERVER_API_KEY` in `.env` and a real `POSTGRES_PASSWORD`. Clients then send the key in the `x-api-key` header, or as `Authorization: Bearer <key>`.
 
@@ -29,7 +30,7 @@ uv run langgraph dev   # in-memory, hot reload, opens LangSmith Studio
 
 ## Agent server
 
-`src/agent_server/` is a self-hosted server we wrote ourselves. It implements the [LangGraph Agent Server API](https://docs.langchain.com/langsmith/server-api-ref) and is backed by Postgres. It runs the graphs listed in `langgraph.json`, so it replaces `langgraph up` / `langgraph build`, which need a LangSmith Enterprise license key.
+`src/agent_server/` is a self-hosted server we wrote ourselves. It implements the [LangGraph Agent Server API](https://docs.langchain.com/langsmith/server-api-ref), backed by Postgres and Redis. It runs the graphs listed in `langgraph.json`, so it replaces `langgraph up` / `langgraph build`, which need a LangSmith Enterprise license key.
 
 Any client that talks to `langgraph dev` works unchanged; just point it at the new URL:
 
@@ -62,13 +63,33 @@ The same applies to `useStream` from `@langchain/langgraph-sdk/react` and to [Ag
 | Store | put, get, delete, search, namespaces. Semantic search is available through `store.index` in `langgraph.json`. |
 | [Agent Protocol](https://github.com/langchain-ai/agent-protocol) aliases | `/agents/*`, `/runs/search`, `/runs/{run_id}` (get, delete, wait, stream, cancel) |
 
-**Durability:** runs are recorded in Postgres before they execute. If the container is stopped or crashes mid-run, it resumes that run from its last checkpoint on the next start. To mark such runs as `error` instead, set `RESUME_INTERRUPTED_RUNS=false`.
+### Architecture
+
+It follows the [official Agent Server](https://docs.langchain.com/langsmith/agent-server#task-queue) split between API servers and queue workers. One image runs in one of three modes (`AGENT_SERVER_MODE`):
+
+| Mode | Serves the API | Executes runs | Used for |
+|---|---|---|---|
+| `api` | yes | no | the `api` service; scale on request volume |
+| `queue` | only `/ok` | yes, up to `N_JOBS_PER_WORKER` at a time | the `queue` service; scale on pending runs |
+| `all` (default) | yes | yes | a single process, e.g. `uv run agent-server` locally |
+
+- **Postgres** is the only durable store and is also the run queue. A worker claims a run atomically, oldest first. A unique index ensures a thread never has two runs executing at once, across all replicas.
+- **Redis** carries only ephemeral data:
+  - a list that wakes idle workers when a run is created,
+  - a pub/sub channel for cancels,
+  - Redis Streams holding each run's and each thread's recent events.
+- **Streams and reconnects:** because events live in Redis Streams, a client can reconnect to any `api` replica and resume. The legacy runs API resumes with `Last-Event-ID`; `useStream` resumes with `since`. The official server uses pub/sub for live output instead, so it can't replay missed events to a different replica.
+
+**Durability:** runs are written to Postgres before they execute.
+- **A worker dies:** workers renew a lease on their runs every `RUN_HEARTBEAT_SECONDS`. If a worker crashes, its lease expires after `RUN_LEASE_SECONDS`, and another worker resumes the run from its last checkpoint.
+- **A worker stops normally** (`docker compose stop`, a redeploy, scaling down): it finishes what it can within `GRACEFUL_SHUTDOWN_SECONDS` and hands the rest back to the queue immediately.
+- To mark cut-off runs as `error` instead of resuming them, set `RESUME_INTERRUPTED_RUNS=false`.
 
 ### Not supported (yet)
 
 - Crons, webhooks, `threads/copy`, custom auth handlers (`auth` in `langgraph.json`) and TTLs.
 - The WebSocket transport for event streaming (the default SSE transport works), and the `agent.getTree` / `state.*` / `input.inject` commands.
-- Horizontal scaling: run **one** `agent-server` replica. Per-thread locking and live stream buffers are in-process, so there is no Redis. One replica runs up to `N_JOBS_PER_WORKER` (default 10) runs concurrently. If you outgrow that, the next step is Postgres advisory locks plus Redis pub/sub for streams.
+- Autoscaling. Scale manually with `--scale`; on Kubernetes, scale `queue` on pending runs yourself.
 - LangSmith Studio's deployment view. Studio still works against `langgraph dev`, and LangSmith tracing works from the server when you set `LANGSMITH_API_KEY` and `LANGSMITH_TRACING=true`.
 
 ### Configuration
@@ -76,9 +97,15 @@ The same applies to `useStream` from `@langchain/langgraph-sdk/react` and to [Ag
 | Variable | Default | Purpose |
 |---|---|---|
 | `DATABASE_URI` | set by compose | Postgres connection string |
+| `REDIS_URI` | set by compose | Redis connection string |
+| `AGENT_SERVER_MODE` | `all` | `api`, `queue` or `all` (see Architecture) |
 | `AGENT_SERVER_API_KEY` | none | Require this API key on every endpoint except `/ok` and `/info` |
 | `LANGGRAPH_CONFIG` | `langgraph.json` | Which graphs to serve |
-| `N_JOBS_PER_WORKER` | `10` | Max concurrent runs |
+| `N_JOBS_PER_WORKER` | `10` | Max concurrent runs per queue worker |
+| `RUN_LEASE_SECONDS` | `30` | How long a crashed worker's runs wait before another worker takes them |
+| `RUN_HEARTBEAT_SECONDS` | `10` | How often workers renew leases and look for expired ones |
+| `GRACEFUL_SHUTDOWN_SECONDS` | `30` | Drain time for a stopping worker; keep it below the container's stop grace period |
+| `REDIS_MAX_CONNECTIONS` | `500` | Redis pool size per process; each open stream holds one connection |
 | `CORS_ALLOW_ORIGINS` | `*` | Comma-separated origins, for browser clients |
 | `STREAM_RETENTION_SECONDS` | `300` | How long finished runs stay replayable over `/stream` |
 | `RESUME_INTERRUPTED_RUNS` | `true` | Resume runs cut off by a restart |
@@ -87,7 +114,15 @@ The same applies to `useStream` from `@langchain/langgraph-sdk/react` and to [Ag
 ## Layout
 
 - `src/langchain_assistant/agent.py` - deep agent + MCP tools + `docs-researcher` subagent
-- `src/agent_server/` - self-hosted Agent Server (FastAPI + Postgres)
-  - `app.py` HTTP routes · `runs.py` run queue & execution · `db.py` schema & queries · `broker.py` SSE fan-out · `graphs.py` graph loading
+- `src/agent_server/` - self-hosted Agent Server (FastAPI + Postgres + Redis)
+  - `app.py` HTTP routes and mode wiring
+  - `runs.py` API side of runs (enqueue, cancel, wait)
+  - `queue.py` queue worker (claim, lease, reaper, drain)
+  - `executor.py` runs one graph and records the outcome
+  - `streams.py` Redis Streams event logs
+  - `db.py` schema and queries
+  - `protocol.py` event-streaming (v2) wire format
+  - `graphs.py` graph loading
 - `langgraph.json` - graphs served by both `langgraph dev` and the agent server
-- `Dockerfile`, `docker-compose.yml` - production deployment
+- `Dockerfile`, `docker-compose.yml`, `deploy/nginx.conf` - production deployment
+- `tests/` - integration tests (`docker compose -f tests/compose.yml up -d --wait && uv run pytest`) and multi-replica end-to-end tests (`uv run pytest -m e2e`)

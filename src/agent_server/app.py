@@ -2,6 +2,9 @@
 
 Only the subset of endpoints used by `langgraph_sdk`, `useStream` and
 Agent Chat UI is implemented: assistants, threads, runs and the store.
+
+``AGENT_SERVER_MODE`` picks the role of this process: ``api`` serves HTTP,
+``queue`` executes runs (and only answers ``/ok``), ``all`` does both.
 """
 
 import json
@@ -16,6 +19,8 @@ from uuid import UUID, uuid4, uuid5
 
 import psycopg.errors
 from dotenv import load_dotenv
+from redis.asyncio import Redis
+from redis.exceptions import RedisError
 from fastapi import Body, FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, Response, StreamingResponse
@@ -23,13 +28,16 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.store.postgres.aio import AsyncPostgresStore
 
 from . import serde
-from .broker import Broker
 from .config import Settings, load_settings
 from .db import Database
+from .executor import Executor, sync_thread
 from .graphs import GraphRegistry
-from .protocol import EventHub, Filter, is_supported_channel
-from .runs import RunConflict, RunManager
+from .protocol import Filter, is_supported_channel
+from .queue import QueueWorker
+from .redis_client import create_redis
+from .runs import RunConflict, RunService
 from .state import snapshot_to_thread_state
+from .streams import RunEvents, ThreadEvents
 
 logger = logging.getLogger("agent_server")
 
@@ -53,9 +61,13 @@ class JSON(JSONResponse):
 class Server:
     settings: Settings
     db: Database
+    redis: Redis
     graphs: GraphRegistry
-    runs: RunManager
+    runs: RunService
+    run_events: RunEvents
+    thread_events: ThreadEvents
     store: AsyncPostgresStore
+    worker: QueueWorker | None = None
 
 
 server = Server()
@@ -69,26 +81,45 @@ async def lifespan(_app: FastAPI):
 
     db = Database(settings.database_uri, settings.pool_max_size)
     await db.open()
+    redis = create_redis(settings.redis_uri, settings.redis_max_connections)
     checkpointer = AsyncPostgresSaver(db.pool)
-    await checkpointer.setup()
     store_config = json.loads(settings.config_path.read_text()).get("store") or {}
     store = AsyncPostgresStore(db.pool, index=store_config.get("index"))
-    await store.setup()
+    async with db.setup_lock():  # replicas starting together migrate one at a time
+        await db.migrate()
+        await checkpointer.setup()
+        await store.setup()
 
     graphs = GraphRegistry(settings.graphs, settings.config_path.parent, checkpointer, store)
     graphs.load_all()
     for graph_id in graphs.graph_ids:
         await db.upsert_system_assistant(system_assistant_id(graph_id), graph_id)
 
-    hub = EventHub(settings.stream_retention_seconds)
-    runs = RunManager(db, graphs, Broker(settings.stream_retention_seconds), hub, settings.max_concurrent_runs)
-    server.settings, server.db, server.graphs, server.runs, server.store = settings, db, graphs, runs, store
-    await runs.recover(settings.resume_interrupted_runs)
-    logger.info("Agent server ready with graphs: %s", ", ".join(graphs.graph_ids))
+    run_events = RunEvents(redis, settings.stream_retention_seconds)
+    thread_events = ThreadEvents(redis, settings.stream_retention_seconds)
+    server.settings, server.db, server.redis, server.graphs, server.store = settings, db, redis, graphs, store
+    server.run_events, server.thread_events = run_events, thread_events
+    server.runs = RunService(db, graphs, redis, run_events, thread_events)
+    server.worker = None
+    if settings.mode in ("all", "queue"):
+        server.worker = QueueWorker(
+            db,
+            redis,
+            Executor(db, graphs, run_events, thread_events),
+            concurrency=settings.max_concurrent_runs,
+            lease_seconds=settings.run_lease_seconds,
+            heartbeat_seconds=settings.run_heartbeat_seconds,
+            resume_interrupted=settings.resume_interrupted_runs,
+        )
+        await server.worker.start()
+    logger.info("Agent server ready (mode=%s) with graphs: %s", settings.mode, ", ".join(graphs.graph_ids))
     try:
         yield
     finally:
-        await runs.shutdown()
+        if server.worker is not None:
+            # Leave a margin inside the container's stop grace period to hand runs back.
+            await server.worker.stop(max(settings.graceful_shutdown_seconds - 5, 0))
+        await redis.aclose()
         await db.close()
 
 
@@ -100,6 +131,14 @@ app.add_middleware(
     allow_headers=["*"],
     expose_headers=["Content-Location", "Location", "X-Pagination-Total"],
 )
+
+
+@app.middleware("http")
+async def queue_mode_only_health(request: Request, call_next):
+    # Queue workers run graphs only; all API traffic goes to `api` replicas.
+    if getattr(server, "settings", None) and server.settings.mode == "queue" and request.url.path != "/ok":
+        return JSON({"detail": "This is a queue worker; send API requests to an api server"}, status_code=404)
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -123,6 +162,12 @@ async def _conflict(_request: Request, exc: RunConflict):
 @app.exception_handler(ValueError)
 async def _invalid(_request: Request, exc: ValueError):
     return JSON({"detail": str(exc)}, status_code=422)
+
+
+@app.exception_handler(RedisError)
+async def _redis_down(_request: Request, exc: RedisError):
+    logger.warning("Redis unavailable: %s", exc)
+    return JSON({"detail": "Streaming backend unavailable"}, status_code=503)
 
 
 # -- helpers ------------------------------------------------------------------
@@ -205,7 +250,7 @@ async def graph_for_thread(thread: dict):
     return graph
 
 
-def sse(event: str, data: bytes, event_id: int | None = None) -> bytes:
+def sse(event: str, data: bytes, event_id: int | str | None = None) -> bytes:
     event = event.replace("\n", "").replace("\r", "")
     out = b"event: " + event.encode() + b"\r\ndata: " + data + b"\r\n"
     if event_id is not None:
@@ -213,25 +258,25 @@ def sse(event: str, data: bytes, event_id: int | None = None) -> bytes:
     return out + b"\r\n"
 
 
-async def sse_run_events(run_id: UUID, after: int, cancel_on_disconnect: bool) -> AsyncIterator[bytes]:
-    stream = server.runs.broker.get(run_id)
-    if stream is None:
-        return
+async def sse_run_events(run_id: UUID, after: str | None, cancel_on_disconnect: bool) -> AsyncIterator[bytes]:
+    async def done() -> bool:
+        return not await server.runs.is_active(run_id)
+
     finished = False
     try:
-        async for item in stream.subscribe(after):
+        async for item in server.run_events.subscribe(run_id, after, done):
             if item is None:
                 yield b": heartbeat\r\n\r\n"
                 continue
-            seq, event, data = item
-            yield sse(event, data, seq)
+            entry_id, event, data = item
+            yield sse(event, data, entry_id)
         finished = True
     finally:
-        if not finished and cancel_on_disconnect and server.runs.is_active(run_id):
+        if not finished and cancel_on_disconnect and await server.runs.is_active(run_id):
             await server.runs.cancel(run_id)
 
 
-def stream_response(run: dict, body: dict, after: int = -1) -> StreamingResponse:
+def stream_response(run: dict, body: dict, after: str | None = None) -> StreamingResponse:
     run_id, thread_id = run["run_id"], run["thread_id"]
     return StreamingResponse(
         sse_run_events(run_id, after, body.get("on_disconnect") == "cancel"),
@@ -265,8 +310,12 @@ async def run_result(thread_id: UUID, run_id: UUID) -> dict:
 
 @app.get("/ok")
 async def ok():
-    async with server.db.pool.connection() as conn:
-        await conn.execute("SELECT 1")
+    try:
+        async with server.db.pool.connection() as conn:
+            await conn.execute("SELECT 1")
+        await server.redis.ping()
+    except Exception as exc:  # noqa: BLE001 - report, don't crash the probe
+        return JSON({"ok": False, "detail": f"{type(exc).__name__}: {exc}"}, status_code=503)
     return {"ok": True}
 
 
@@ -399,7 +448,7 @@ async def delete_thread(thread_id: UUID):
         await server.runs.cancel(run["run_id"])
     await server.graphs.checkpointer.adelete_thread(str(thread_id))
     await server.db.delete_thread(thread_id)
-    server.runs.hub.drop(thread_id)
+    await server.thread_events.delete(thread_id)
     return Response(status_code=204)
 
 
@@ -437,11 +486,12 @@ async def update_thread_state(thread_id: UUID, body: dict = Body(...)):
         checkpoint = {**checkpoint, "checkpoint_id": body["checkpoint_id"]}
     configurable.update({k: v for k, v in checkpoint.items() if k != "thread_id"})
     new_config = await graph.aupdate_state({"configurable": configurable}, body.get("values"), as_node=body.get("as_node"))
-    await server.runs._sync_thread(thread_id, graph, None)
+    await sync_thread(server.db, thread_id, graph, None)
     return {"checkpoint": new_config["configurable"]}
 
 
-@app.api_route("/threads/{thread_id}/history", methods=["GET", "POST"])
+@app.get("/threads/{thread_id}/history", operation_id="get_thread_history")
+@app.post("/threads/{thread_id}/history", operation_id="post_thread_history")
 async def thread_history(thread_id: UUID, request: Request, limit: int = Query(10)):
     body = (await request.json() if await request.body() else {}) if request.method == "POST" else {}
     thread = await get_thread_or_404(thread_id)
@@ -515,6 +565,7 @@ async def create_background_run(thread_id: UUID, body: dict = Body(...)):
 
 @app.post("/threads/{thread_id}/runs/stream")
 async def create_stream_run(thread_id: UUID, body: dict = Body(...)):
+    await server.redis.ping()  # fail with 503 before creating a run nobody can watch
     return stream_response(await _create_run(thread_id, body), body)
 
 
@@ -532,6 +583,7 @@ async def create_stateless_background_run(body: dict = Body(...)):
 
 @app.post("/runs/stream")
 async def create_stateless_stream_run(body: dict = Body(...)):
+    await server.redis.ping()
     return stream_response(await _create_run(None, body), body)
 
 
@@ -541,10 +593,9 @@ async def create_stateless_wait_run(body: dict = Body(...)):
     if not run["kwargs"].get("temporary"):
         await server.runs.join(run["run_id"])
         return await run_result(run["thread_id"], run["run_id"])
-    stream = server.runs.broker.get(run["run_id"])
     await server.runs.join(run["run_id"])
-    # The thread may already be deleted, so answer from the last streamed values.
-    for _seq, event, data in reversed(stream.events if stream else []):
+    # The thread is deleted by now, so answer from the last streamed values.
+    for _id, event, data in reversed(await server.run_events.entries(run["run_id"])):
         if event == "values":
             return Response(data, media_type="application/json")
         if event == "error":
@@ -571,7 +622,7 @@ async def delete_run(thread_id: UUID, run_id: UUID):
     run = await server.db.get_run(thread_id, run_id)
     if run is None:
         raise HTTPException(404, f"Run {run_id} not found")
-    if server.runs.is_active(run_id):
+    if await server.runs.is_active(run_id):
         raise HTTPException(409, "Cannot delete an active run; cancel it first")
     await server.db.delete_run(thread_id, run_id)
     return Response(status_code=204)
@@ -603,8 +654,8 @@ async def join_run_stream(thread_id: UUID, run_id: UUID, request: Request, cance
     run = await server.db.get_run(thread_id, run_id)
     if run is None:
         raise HTTPException(404, f"Run {run_id} not found")
-    last_event_id = request.headers.get("last-event-id")
-    after = int(last_event_id) if last_event_id and last_event_id.isdigit() else -1
+    await server.redis.ping()
+    after = request.headers.get("last-event-id")
     return stream_response(run, {"on_disconnect": "cancel" if cancel_on_disconnect else "continue"}, after)
 
 
@@ -636,10 +687,10 @@ async def thread_event_stream(thread_id: UUID, body: dict = Body(...)):
     since = since if isinstance(since, int) and not isinstance(since, bool) and since >= 0 else None
 
     flt = Filter(frozenset(channels), namespaces, depth)
-    log = server.runs.hub.log(thread_id)
+    await server.redis.ping()
 
     async def events():
-        async for item in log.subscribe(flt, since):
+        async for item in server.thread_events.subscribe(thread_id, flt, since):
             if item is None:
                 yield b": heartbeat\r\n\r\n"
             else:
@@ -681,7 +732,7 @@ async def thread_command(thread_id: UUID, command: dict = Body(...)):
         "type": "success",
         "id": command_id,
         "result": {"run_id": str(run["run_id"])},
-        "meta": {"applied_through_seq": server.runs.hub.log(thread_id).last_seq},
+        "meta": {"applied_through_seq": await server.thread_events.last_seq(thread_id)},
     }
 
 
@@ -791,7 +842,7 @@ async def get_run_top(run_id: UUID):
 @app.delete("/runs/{run_id}", status_code=204)
 async def delete_run_top(run_id: UUID):
     run = await _run_or_404(run_id)
-    if server.runs.is_active(run_id):
+    if await server.runs.is_active(run_id):
         await server.runs.cancel(run_id)
         await server.runs.join(run_id)
     await server.db.delete_run(run["thread_id"], run_id)

@@ -4,9 +4,12 @@ Checkpoints and the long-term memory store live in the tables managed by
 ``langgraph-checkpoint-postgres``; this module only owns the resource tables.
 """
 
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from typing import Any
 from uuid import UUID
 
+import psycopg.errors
 from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
@@ -55,7 +58,37 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 CREATE INDEX IF NOT EXISTS runs_thread_idx ON runs (thread_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS runs_status_idx ON runs (status) WHERE status IN ('pending', 'running');
+
+-- Queue: which worker holds a running run, until when, and how often it was claimed.
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS worker_id text;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS lease_until timestamptz;
+ALTER TABLE runs ADD COLUMN IF NOT EXISTS attempt integer NOT NULL DEFAULT 0;
+-- At most one running run per thread, across every worker.
+CREATE UNIQUE INDEX IF NOT EXISTS runs_one_running_per_thread ON runs (thread_id) WHERE status = 'running';
 """
+
+# Serializes schema setup when several replicas start at once.
+SETUP_LOCK_ID = 7_263_541
+
+CLAIM_RUN = """
+UPDATE runs SET status = 'running', worker_id = %(worker_id)s,
+       lease_until = now() + make_interval(secs => %(lease)s),
+       attempt = attempt + 1, updated_at = now()
+WHERE run_id = (
+    SELECT r.run_id FROM runs r
+    WHERE r.status = 'pending'
+      AND r.created_at = (SELECT min(p.created_at) FROM runs p
+                          WHERE p.thread_id = r.thread_id AND p.status = 'pending')
+      AND NOT EXISTS (SELECT 1 FROM runs x WHERE x.thread_id = r.thread_id AND x.status = 'running')
+    ORDER BY r.created_at
+    FOR UPDATE SKIP LOCKED
+    LIMIT 1
+)
+RETURNING *
+"""
+
+# A NULL lease means the row predates leases (or was never renewed): treat it as expired.
+EXPIRED = "status = 'running' AND (lease_until IS NULL OR lease_until < now())"
 
 ACTIVE_RUN_STATUSES = ("pending", "running")
 
@@ -83,6 +116,18 @@ class Database:
 
     async def open(self) -> None:
         await self.pool.open(wait=True)
+
+    @asynccontextmanager
+    async def setup_lock(self) -> AsyncIterator[None]:
+        """Hold a cluster-wide advisory lock while running migrations."""
+        async with self.pool.connection() as conn:
+            await conn.execute("SELECT pg_advisory_lock(%s)", (SETUP_LOCK_ID,))
+            try:
+                yield
+            finally:
+                await conn.execute("SELECT pg_advisory_unlock(%s)", (SETUP_LOCK_ID,))
+
+    async def migrate(self) -> None:
         async with self.pool.connection() as conn:
             await conn.execute(SCHEMA, prepare=False)
 
@@ -263,12 +308,23 @@ class Database:
         metadata: dict,
         kwargs: dict,
         multitask_strategy: str,
+        *,
+        graph_id: str,
     ) -> dict:
-        return await self._one(
-            """INSERT INTO runs (run_id, thread_id, assistant_id, metadata, kwargs, multitask_strategy)
-               VALUES (%s, %s, %s, %s, %s, %s) RETURNING *""",
-            (run_id, thread_id, assistant_id, _json(metadata), _json(kwargs), multitask_strategy),
-        )
+        """Insert a pending run and mark its thread busy, atomically."""
+        async with self.pool.connection() as conn, conn.transaction():
+            cur = await conn.execute(
+                """INSERT INTO runs (run_id, thread_id, assistant_id, metadata, kwargs, multitask_strategy)
+                   VALUES (%s, %s, %s, %s, %s, %s) RETURNING *""",
+                (run_id, thread_id, assistant_id, _json(metadata), _json(kwargs), multitask_strategy),
+            )
+            run = await cur.fetchone()
+            await conn.execute(
+                """UPDATE threads SET status = 'busy', metadata = metadata || %s, updated_at = now()
+                   WHERE thread_id = %s""",
+                (_json({"graph_id": graph_id, "assistant_id": str(assistant_id)}), thread_id),
+            )
+        return run
 
     async def get_run(self, thread_id: UUID, run_id: UUID) -> dict | None:
         return await self._one(
@@ -308,17 +364,66 @@ class Database:
             (thread_id, list(ACTIVE_RUN_STATUSES)),
         )
 
-    async def all_active_runs(self) -> list[dict]:
-        return await self._all(
-            "SELECT * FROM runs WHERE status = ANY(%s) ORDER BY created_at",
-            (list(ACTIVE_RUN_STATUSES),),
+    # -- queue ----------------------------------------------------------------
+
+    async def claim_run(self, worker_id: str, lease_seconds: float) -> dict | None:
+        """Atomically take the next runnable run: oldest first, one per thread."""
+        for _ in range(3):
+            try:
+                return await self._one(CLAIM_RUN, {"worker_id": worker_id, "lease": lease_seconds})
+            except psycopg.errors.UniqueViolation:
+                continue  # another worker won a race for the same thread
+        return None
+
+    async def heartbeat(self, worker_id: str, lease_seconds: float, run_ids: list[UUID]) -> None:
+        """Extend the lease on the runs this worker is executing."""
+        await self._one(
+            """UPDATE runs SET lease_until = now() + make_interval(secs => %s)
+               WHERE worker_id = %s AND status = 'running' AND run_id = ANY(%s)""",
+            (lease_seconds, worker_id, list(run_ids)),
         )
 
-    async def set_run_status(self, run_id: UUID, status: str, error: Any = None) -> None:
-        await self._one(
-            "UPDATE runs SET status = %s, error = %s, updated_at = now() WHERE run_id = %s",
-            (status, None if error is None else _json(error), run_id),
+    async def reap_expired(self) -> list[dict]:
+        """Put runs whose worker stopped renewing its lease back in the queue."""
+        return await self._all(
+            f"""UPDATE runs SET status = 'pending', worker_id = NULL, lease_until = NULL, updated_at = now()
+                WHERE {EXPIRED} RETURNING *"""
         )
+
+    async def fail_expired(self, error: dict) -> list[dict]:
+        return await self._all(
+            f"""UPDATE runs SET status = 'error', error = %s, worker_id = NULL, lease_until = NULL,
+                       updated_at = now()
+                WHERE {EXPIRED} RETURNING *""",
+            (_json(error),),
+        )
+
+    async def release_runs(self, worker_id: str, run_ids: list[UUID]) -> None:
+        """Hand runs back to the queue (graceful shutdown)."""
+        await self._one(
+            """UPDATE runs SET status = 'pending', worker_id = NULL, lease_until = NULL, updated_at = now()
+               WHERE run_id = ANY(%s) AND worker_id = %s AND status = 'running'""",
+            (list(run_ids), worker_id),
+        )
+
+    async def finish_run(self, run_id: UUID, worker_id: str, status: str, error: Any) -> bool:
+        """Record a run's outcome, only if this worker still holds it."""
+        row = await self._one(
+            """UPDATE runs SET status = %s, error = %s, worker_id = NULL, lease_until = NULL, updated_at = now()
+               WHERE run_id = %s AND worker_id = %s AND status = 'running' RETURNING run_id""",
+            (status, None if error is None else _json(error), run_id, worker_id),
+        )
+        return row is not None
+
+    async def cancel_pending(self, run_id: UUID) -> dict | None:
+        return await self._one(
+            """UPDATE runs SET status = 'interrupted', updated_at = now()
+               WHERE run_id = %s AND status = 'pending' RETURNING *""",
+            (run_id,),
+        )
+
+    async def delete_pending(self, run_id: UUID) -> dict | None:
+        return await self._one("DELETE FROM runs WHERE run_id = %s AND status = 'pending' RETURNING *", (run_id,))
 
     async def delete_run(self, thread_id: UUID, run_id: UUID) -> bool:
         row = await self._one(

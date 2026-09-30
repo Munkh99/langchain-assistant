@@ -12,9 +12,12 @@ def main() -> None:
         "agent_server.app:app",
         host=os.getenv("HOST", "0.0.0.0"),
         port=int(os.getenv("PORT", "8000")),
-        # One process: runs, per-thread locks and stream buffers live in memory.
+        # Scale with more containers (api / queue replicas), not processes per container.
         workers=1,
-        timeout_graceful_shutdown=int(os.getenv("GRACEFUL_SHUTDOWN_SECONDS", "30")),
+        # Open SSE connections get a few seconds, then close; clients reconnect
+        # (through the load balancer) and resume. The queue worker's drain,
+        # GRACEFUL_SHUTDOWN_SECONDS, runs after this in the app's lifespan.
+        timeout_graceful_shutdown=5,
         log_level=os.getenv("LOG_LEVEL", "info").lower(),
     )
 

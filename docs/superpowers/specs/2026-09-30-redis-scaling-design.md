@@ -146,7 +146,7 @@ On SIGTERM:
   3. Build the envelope with that `seq` and `event_id = "{run_id}:{seq}"`.
   4. `XADD key MAXLEN ~ 20000 {seq}-0 method … ns … run … payload …`.
   5. `EXPIRE` both keys with `max(STREAM_RETENTION_SECONDS, 60) * 12`.
-- Python serializes the envelope with the literal token `__SEQ__` wherever `seq` goes (`"seq":__SEQ__` and inside `event_id`). The script replaces the token with the new number before `XADD` and returns `seq`. The wire format is unchanged.
+- Python serializes the envelope in three pieces: everything before the seq in `event_id`, the part between the two seq positions, and the rest (`method`, `params`). The script concatenates the pieces around the new `seq` before `XADD` and returns `seq`. User data can't collide with a placeholder, and the wire format is unchanged.
 - Subscribe with `since`: `XRANGE key ({since}-0 +`, then `XREAD BLOCK 5000` from the last id, applying `Filter` in Python. Without `since`, replay from the start of the retained log, as today.
 - `commands` responses report `applied_through_seq` as the current counter value.
 - A rollback drops the run's events: `XRANGE` the log and `XDEL` the entries whose `run` field matches. Thread delete removes both keys.

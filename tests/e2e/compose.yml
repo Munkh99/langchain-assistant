@@ -1,0 +1,66 @@
+# Multi-replica stack for the end-to-end tests (uv run pytest -m e2e):
+#   nginx :8100 ─► api1 :8101, api2 :8102 (both answer to "api")
+#                  queue1, queue2 ─ redis ─ postgres
+# The fixtures bring it up and tear it down; set E2E_KEEP=1 to leave it running.
+name: agent-server-e2e
+
+x-server: &server
+  build: ../..
+  image: langchain-assistant-agent-server
+  volumes: ["../graphs:/graphs:ro"]
+  depends_on:
+    postgres: {condition: service_healthy}
+    redis: {condition: service_healthy}
+
+x-env: &env
+  DATABASE_URI: postgresql://e2e:e2e@postgres:5432/e2e
+  REDIS_URI: redis://redis:6379/0
+  LANGGRAPH_CONFIG: /graphs/langgraph.json
+  AGENT_SERVER_API_KEY: e2e-key
+  SLOW_STEP_SECONDS: "1"
+  # Short leases so crash recovery is observable within a test.
+  RUN_LEASE_SECONDS: "5"
+  RUN_HEARTBEAT_SECONDS: "1"
+  GRACEFUL_SHUTDOWN_SECONDS: "6"
+
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    environment: {POSTGRES_USER: e2e, POSTGRES_PASSWORD: e2e, POSTGRES_DB: e2e}
+    tmpfs: [/var/lib/postgresql/data]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U e2e"], interval: 2s, retries: 30}
+
+  redis:
+    image: redis:7-alpine
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck: {test: ["CMD", "redis-cli", "ping"], interval: 2s, retries: 30}
+
+  api1:
+    <<: *server
+    environment: {<<: *env, AGENT_SERVER_MODE: api}
+    ports: ["8101:8000"]
+    networks: {default: {aliases: [api]}}
+
+  api2:
+    <<: *server
+    environment: {<<: *env, AGENT_SERVER_MODE: api}
+    ports: ["8102:8000"]
+    networks: {default: {aliases: [api]}}
+
+  queue1:
+    <<: *server
+    environment: {<<: *env, AGENT_SERVER_MODE: queue}
+    stop_grace_period: 15s
+
+  queue2:
+    <<: *server
+    environment: {<<: *env, AGENT_SERVER_MODE: queue}
+    stop_grace_period: 15s
+
+  nginx:
+    image: nginx:1.27-alpine
+    ports: ["8100:80"]
+    volumes: ["../../deploy/nginx.conf:/etc/nginx/nginx.conf:ro"]
+    depends_on:
+      api1: {condition: service_healthy}
+      api2: {condition: service_healthy}
