@@ -3,8 +3,8 @@
 import asyncio
 from uuid import uuid4
 
-from agent_server.queue import QueueWorker
-from agent_server.redis_client import CANCEL_CHANNEL, WAKE_KEY, cancel_key
+from agent_server.queue.worker import QueueWorker
+from agent_server.storage.redis import CANCEL_CHANNEL, WAKE_KEY, cancel_key
 
 
 def worker(stack, **overrides) -> QueueWorker:

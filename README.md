@@ -115,14 +115,11 @@ It follows the [official Agent Server](https://docs.langchain.com/langsmith/agen
 
 - `src/langchain_assistant/agent.py` - deep agent + MCP tools + `docs-researcher` subagent
 - `src/agent_server/` - self-hosted Agent Server (FastAPI + Postgres + Redis)
-  - `app.py` HTTP routes and mode wiring
-  - `runs.py` API side of runs (enqueue, cancel, wait)
-  - `queue.py` queue worker (claim, lease, reaper, drain)
-  - `executor.py` runs one graph and records the outcome
-  - `streams.py` Redis Streams event logs
-  - `db.py` schema and queries
-  - `protocol.py` event-streaming (v2) wire format
-  - `graphs.py` graph loading
+  - `api/` HTTP layer: `app.py` (startup, modes, middleware), one router per area (`assistants`, `threads`, `runs`, `streaming` for the v2 protocol, `agent_protocol`, `store`), `run_service.py` (enqueue, cancel, wait)
+  - `queue/` run execution: `worker.py` (claim, lease, reaper, drain), `executor.py` (runs one graph, records the outcome)
+  - `storage/` persistence: `db.py` (tables and queue queries), `redis.py` (client and key names), `streams.py` (Redis Streams event logs)
+  - `wire/` formats: `protocol.py` (v2 event protocol), `state.py` (thread state), `serde.py` (JSON)
+  - `config.py`, `graphs.py` (loads the graphs in `langgraph.json`)
 - `langgraph.json` - graphs served by both `langgraph dev` and the agent server
 - `Dockerfile`, `docker-compose.yml`, `deploy/nginx.conf` - production deployment
 - `tests/` - integration tests (`docker compose -f tests/compose.yml up -d --wait && uv run pytest`) and multi-replica end-to-end tests (`uv run pytest -m e2e`)

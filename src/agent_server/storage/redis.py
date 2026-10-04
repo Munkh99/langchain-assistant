@@ -8,6 +8,9 @@ streams. Everything durable lives in Postgres.
 from uuid import UUID
 
 from redis.asyncio import BlockingConnectionPool, Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import ExponentialBackoff
+from redis.exceptions import ConnectionError as RedisConnectionError
 
 WAKE_KEY = "agent:wake"
 CANCEL_CHANNEL = "agent:cancel"
@@ -36,5 +39,9 @@ def create_redis(uri: str, max_connections: int) -> Redis:
         socket_connect_timeout=5,
         socket_keepalive=True,
         health_check_interval=30,
+        # After a Redis restart every pooled connection is dead and fails its
+        # next command once; reconnect and retry instead of surfacing that.
+        retry=Retry(ExponentialBackoff(cap=1, base=0.05), 3),
+        retry_on_error=[RedisConnectionError],
     )
     return Redis(connection_pool=pool)

@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import pytest
 
-from agent_server.protocol import Filter
+from agent_server.wire.protocol import Filter
 
 
 def no_cancel():
@@ -152,3 +152,19 @@ async def test_temporary_run_deletes_thread(stack):
     assert await stack.db.get_thread(run["thread_id"]) is None
     values = [json.loads(d) for _, e, d in await stack.run_events.entries(run["run_id"]) if e == "values"]
     assert "PONG" in values[-1]["messages"][-1]["content"]
+
+
+async def test_rollback_prefers_checkpointer_delete_for_runs(stack, monkeypatch):
+    deleted = []
+
+    async def delete_for_runs(run_ids):
+        deleted.extend(run_ids)
+
+    monkeypatch.setattr(stack.checkpointer, "adelete_for_runs", delete_for_runs)
+    run = await claim(stack, "SLOW")
+    task = asyncio.create_task(stack.executor.execute(run, "w1", lambda: "rollback"))
+    await wait_for_steps(stack, run["thread_id"], 1)
+    task.cancel()
+    await task
+    assert deleted == [str(run["run_id"])]
+    assert await stack.db.get_run_by_id(run["run_id"]) is None

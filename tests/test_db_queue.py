@@ -134,7 +134,7 @@ async def test_cancel_and_delete_pending_only_touch_pending(db):
 
 
 async def test_migrate_is_idempotent_and_safe_concurrently(db):
-    from agent_server.db import Database
+    from agent_server.storage.db import Database
     from conftest import PG_URI
 
     others = [Database(PG_URI, 2) for _ in range(3)]

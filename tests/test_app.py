@@ -41,7 +41,7 @@ async def url(db, redis, monkeypatch):
     monkeypatch.setenv("RUN_HEARTBEAT_SECONDS", "1")
     monkeypatch.setenv("GRACEFUL_SHUTDOWN_SECONDS", "5")
     monkeypatch.delenv("AGENT_SERVER_API_KEY", raising=False)
-    from agent_server.app import app
+    from agent_server.api.app import app
 
     port = free_port()
     server = uvicorn.Server(
@@ -85,8 +85,8 @@ async def protocol_events(http, thread_id, channels, since=None, until=("complet
 
 async def test_ok_checks_postgres_and_redis(http):
     assert (await http.get("/ok")).json() == {"ok": True}
-    from agent_server.app import server
-    from agent_server.redis_client import create_redis
+    from agent_server.api.common import server
+    from agent_server.storage.redis import create_redis
 
     real = server.redis
     server.redis = create_redis("redis://127.0.0.1:1/0", 2)
@@ -219,7 +219,7 @@ async def test_store_roundtrip(client):
 
 
 async def test_queue_mode_serves_only_ok(http):
-    from agent_server.app import server
+    from agent_server.api.common import server
 
     real = server.settings
     server.settings = dataclasses.replace(real, mode="queue")
@@ -232,8 +232,8 @@ async def test_queue_mode_serves_only_ok(http):
 
 @pytest.mark.parametrize("path", ["/threads/{t}/runs/stream"])
 async def test_streaming_returns_503_without_redis(client, http, path):
-    from agent_server.app import server
-    from agent_server.redis_client import create_redis
+    from agent_server.api.common import server
+    from agent_server.storage.redis import create_redis
 
     thread_id = (await client.threads.create())["thread_id"]
     real = server.redis
@@ -244,3 +244,12 @@ async def test_streaming_returns_503_without_redis(client, http, path):
     finally:
         await server.redis.aclose()
         server.redis = real
+
+
+async def test_list_and_get_runs(client):
+    thread_id = (await client.threads.create())["thread_id"]
+    run = await client.runs.create(thread_id, G, input=user("hi"))
+    await client.runs.join(thread_id, run["run_id"])
+    listed = await client.runs.list(thread_id)
+    assert [r["run_id"] for r in listed] == [run["run_id"]] and listed[0]["status"] == "success"
+    assert (await client.runs.get(thread_id, run["run_id"]))["status"] == "success"

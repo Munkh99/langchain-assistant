@@ -6,8 +6,8 @@ from uuid import uuid4
 
 import pytest
 
-from agent_server.protocol import Filter
-from agent_server.streams import RunEvents, ThreadEvents
+from agent_server.wire.protocol import Filter
+from agent_server.storage.streams import RunEvents, ThreadEvents
 
 
 async def collect(agen, limit=None, timeout=5.0):

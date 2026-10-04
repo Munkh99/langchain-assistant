@@ -10,8 +10,8 @@ from uuid import UUID, uuid4
 import pytest
 import pytest_asyncio
 
-from agent_server.db import Database
-from agent_server.redis_client import create_redis
+from agent_server.storage.db import Database
+from agent_server.storage.redis import create_redis
 
 PG_URI = os.getenv("TEST_DATABASE_URI", "postgresql://test:test@localhost:55432/test")
 REDIS_URI = os.getenv("TEST_REDIS_URI", "redis://localhost:56379/0")
@@ -76,9 +76,9 @@ async def stack(db, redis):
     from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
     from langgraph.store.postgres.aio import AsyncPostgresStore
 
-    from agent_server.executor import Executor
+    from agent_server.queue.executor import Executor
     from agent_server.graphs import GraphRegistry
-    from agent_server.streams import RunEvents, ThreadEvents
+    from agent_server.storage.streams import RunEvents, ThreadEvents
 
     checkpointer = AsyncPostgresSaver(db.pool)
     store = AsyncPostgresStore(db.pool)

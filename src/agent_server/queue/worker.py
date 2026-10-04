@@ -22,9 +22,9 @@ from uuid import UUID, uuid4
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
-from .db import Database
+from ..storage.db import Database
+from ..storage.redis import CANCEL_CHANNEL, WAKE_KEY, cancel_key
 from .executor import Executor
-from .redis_client import CANCEL_CHANNEL, WAKE_KEY, cancel_key
 
 logger = logging.getLogger("agent_server.queue")
 

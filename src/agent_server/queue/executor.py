@@ -21,12 +21,12 @@ from langchain_core.messages import (
 from langgraph.types import Command, Send
 from redis.exceptions import RedisError
 
-from . import serde
-from .db import Database
-from .graphs import GraphRegistry
-from .protocol import ExtraModes, normalize
-from .state import thread_interrupts
-from .streams import RunEvents, ThreadEvents
+from ..graphs import GraphRegistry
+from ..storage.db import Database
+from ..storage.streams import RunEvents, ThreadEvents
+from ..wire import serde
+from ..wire.protocol import ExtraModes, normalize
+from ..wire.state import thread_interrupts
 
 logger = logging.getLogger("agent_server.executor")
 
@@ -152,7 +152,7 @@ class Executor:
                 raise  # shutdown: the worker hands the run back to the queue
             status = "interrupted"
             if action == "rollback":
-                await self.db.delete_run_checkpoints(thread_id, run_id)
+                await self._delete_run_checkpoints(thread_id, run_id)
                 status = None
         except Exception as exc:  # noqa: BLE001 - surfaced to the client
             logger.exception("Run %s failed", run_id)
@@ -195,6 +195,14 @@ class Executor:
         if graph_id not in self.graphs.graph_ids:
             return None
         return await self.graphs.get(graph_id, {"configurable": {"thread_id": str(thread_id)}})
+
+    async def _delete_run_checkpoints(self, thread_id: UUID, run_id: UUID) -> None:
+        """Remove what a rolled-back run wrote, preferring the checkpointer's own API."""
+        try:
+            await self.graphs.checkpointer.adelete_for_runs([str(run_id)])
+        except NotImplementedError:
+            # langgraph-checkpoint-postgres 3.1 doesn't implement it yet; delete by run_id metadata.
+            await self.db.delete_run_checkpoints(thread_id, run_id)
 
     async def _delete_owned(self, run_id: UUID, worker_id: str) -> bool:
         run = await self.db.get_run_by_id(run_id)

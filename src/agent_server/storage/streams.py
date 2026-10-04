@@ -18,8 +18,8 @@ from uuid import UUID
 
 from redis.asyncio import Redis
 
-from . import serde
-from .protocol import Filter
+from ..wire import serde
+from ..wire.protocol import Filter
 
 END = "__end__"  # internal marker: the run finished; never sent to clients
 MAX_EVENTS_PER_RUN = 50_000

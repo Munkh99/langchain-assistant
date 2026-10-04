@@ -9,7 +9,7 @@ import uvicorn
 def main() -> None:
     logging.basicConfig(level=os.getenv("LOG_LEVEL", "INFO").upper(), format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     uvicorn.run(
-        "agent_server.app:app",
+        "agent_server.api.app:app",
         host=os.getenv("HOST", "0.0.0.0"),
         port=int(os.getenv("PORT", "8000")),
         # Scale with more containers (api / queue replicas), not processes per container.

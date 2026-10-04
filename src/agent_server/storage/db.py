@@ -14,7 +14,7 @@ from psycopg.rows import dict_row
 from psycopg.types.json import Jsonb
 from psycopg_pool import AsyncConnectionPool
 
-from . import serde
+from ..wire import serde
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS assistants (
