@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12"
 resolution-markers = [
     "python_full_version >= '3.14' and sys_platform == 'win32'",
@@ -1176,6 +1176,7 @@ source = { editable = "." }
 dependencies = [
     { name = "deepagents" },
     { name = "fastapi" },
+    { name = "httpx" },
     { name = "langchain-mcp-adapters" },
     { name = "langchain-nvidia-ai-endpoints" },
     { name = "langgraph-checkpoint-postgres" },
@@ -1197,6 +1198,7 @@ dev = [
 requires-dist = [
     { name = "deepagents", specifier = ">=0.7.18" },
     { name = "fastapi", specifier = ">=0.115" },
+    { name = "httpx", specifier = ">=0.27" },
     { name = "langchain-mcp-adapters", specifier = ">=0.3.2" },
     { name = "langchain-nvidia-ai-endpoints", specifier = ">=1.4.3" },
     { name = "langgraph-checkpoint-postgres", specifier = ">=3.0" },

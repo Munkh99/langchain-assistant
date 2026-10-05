@@ -12,6 +12,7 @@ from uuid import UUID, uuid4
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
+from ..auth import current_user
 from ..graphs import GraphRegistry
 from ..queue.executor import sync_thread
 from ..storage.db import ACTIVE_RUN_STATUSES, Database
@@ -71,6 +72,8 @@ class RunService:
             "temporary": temporary,
             # "v2": started over /threads/{id}/commands, streams protocol events only.
             "protocol": payload.get("protocol") or "v1",
+            # The caller, from custom auth; the worker hands it to the graph as langgraph_auth_user.
+            "auth_user": current_user(),
         }
         run = await self.db.create_run(
             run_id,

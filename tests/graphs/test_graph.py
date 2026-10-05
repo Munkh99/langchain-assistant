@@ -2,6 +2,7 @@
 
 - ``SLOW``: 10 checkpointed steps of ``SLOW_STEP_SECONDS`` each (default 1.5).
 - ``ASK``: ``interrupt()`` and echo the resume value.
+- ``WHO``: reply with the custom-auth identity the server passed in.
 - anything else: a streamed reply from a fake chat model.
 """
 
@@ -13,6 +14,7 @@ from typing import Annotated
 
 from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import AIMessage
+from langchain_core.runnables import RunnableConfig
 from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.types import interrupt
 
@@ -27,7 +29,7 @@ class State(MessagesState):
 
 def route(state: State) -> str:
     text = state["messages"][-1].content
-    return "slow" if "SLOW" in text else "ask" if "ASK" in text else "llm"
+    return "slow" if "SLOW" in text else "ask" if "ASK" in text else "who" if "WHO" in text else "llm"
 
 
 async def llm(state: State):
@@ -48,12 +50,28 @@ def ask(state: State):
     return {"messages": [AIMessage(f"you answered {answer}")]}
 
 
+def who(state: State, config: RunnableConfig):
+    configurable = config["configurable"]
+    user = configurable.get("langgraph_auth_user")
+    return {
+        "messages": [
+            AIMessage(
+                f"you are {configurable.get('langgraph_auth_user_id')}"
+                f" ({user.identity if user else None}, {user['team'] if user else None},"
+                f" {configurable.get('langgraph_auth_permissions')})"
+            )
+        ]
+    }
+
+
 builder = StateGraph(State)
 builder.add_node(llm)
 builder.add_node(slow)
 builder.add_node(ask)
-builder.add_conditional_edges(START, route, ["llm", "slow", "ask"])
+builder.add_node(who)
+builder.add_conditional_edges(START, route, ["llm", "slow", "ask", "who"])
 builder.add_edge("llm", END)
 builder.add_edge("ask", END)
+builder.add_edge("who", END)
 builder.add_conditional_edges("slow", slow_next, ["slow", END])
 graph = builder.compile()

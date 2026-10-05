@@ -10,7 +10,6 @@ Agent Chat UI is implemented: assistants, threads, runs and the store.
 import json
 import logging
 import os
-import secrets
 from contextlib import asynccontextmanager
 from importlib.metadata import version as package_version
 
@@ -19,8 +18,10 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from langgraph.store.postgres.aio import AsyncPostgresStore
+from langgraph_sdk.auth.exceptions import HTTPException as AuthHTTPException
 from redis.exceptions import RedisError
 
+from ..auth import load_authorizer, reset_current_user, set_current_user
 from ..config import load_settings
 from ..graphs import GraphRegistry
 from ..queue.executor import Executor
@@ -54,6 +55,11 @@ async def lifespan(_app: FastAPI):
 
     graphs = GraphRegistry(settings.graphs, settings.config_path.parent, checkpointer, store)
     graphs.load_all()
+    server.auth = None
+    if settings.mode != "queue":  # queue workers serve no API traffic
+        server.auth = load_authorizer(settings.auth, settings.config_path.parent)
+        if server.auth is None:
+            logger.warning("No auth in %s: every request is allowed", settings.config_path.name)
     for graph_id in graphs.graph_ids:
         await db.upsert_system_assistant(system_assistant_id(graph_id), graph_id)
 
@@ -103,17 +109,32 @@ async def queue_mode_only_health(request: Request, call_next):
     return await call_next(request)
 
 
+PUBLIC_PATHS = ("/ok", "/info", "/docs", "/openapi.json")
+
+
 @app.middleware("http")
-async def api_key_auth(request: Request, call_next):
-    expected = os.getenv("AGENT_SERVER_API_KEY")
-    if expected and request.method != "OPTIONS" and request.url.path not in ("/ok", "/info"):
-        supplied = request.headers.get("x-api-key") or ""
-        auth = request.headers.get("authorization") or ""
-        if auth.lower().startswith("bearer "):
-            supplied = supplied or auth[7:]
-        if not secrets.compare_digest(supplied.encode(), expected.encode()):
-            return JSON({"detail": "Invalid or missing API key"}, status_code=401)
-    return await call_next(request)
+async def authenticate(request: Request, call_next):
+    # Custom auth from langgraph.json: @auth.authenticate identifies the caller of every request.
+    if request.method == "OPTIONS" or request.url.path in PUBLIC_PATHS or getattr(server, "auth", None) is None:
+        return await call_next(request)
+    try:
+        user = await server.auth.authenticate(request)
+    except AuthHTTPException as exc:
+        return _auth_error(exc)
+    token = set_current_user(user)
+    try:
+        return await call_next(request)
+    finally:
+        reset_current_user(token)
+
+
+def _auth_error(exc: AuthHTTPException) -> JSON:
+    return JSON({"detail": exc.detail}, status_code=exc.status_code, headers=exc.headers)
+
+
+@app.exception_handler(AuthHTTPException)
+async def _auth_denied(_request: Request, exc: AuthHTTPException):
+    return _auth_error(exc)
 
 
 @app.exception_handler(RunConflict)

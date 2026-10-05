@@ -7,7 +7,8 @@ from fastapi import APIRouter, Body, HTTPException
 from fastapi.responses import StreamingResponse
 
 from ..wire.protocol import Filter, is_supported_channel
-from .common import JSON, resolve_assistant, server, sse
+from ..auth import matches
+from .common import JSON, authorize, authorize_run, resolve_assistant, server, sse
 from .run_service import RunConflict
 
 router = APIRouter()
@@ -41,6 +42,11 @@ async def thread_event_stream(thread_id: UUID, body: dict = Body(...)):
     since = since if isinstance(since, int) and not isinstance(since, bool) and since >= 0 else None
 
     flt = Filter(frozenset(channels), namespaces, depth)
+    # Clients may subscribe before run.start creates the thread; an existing one must be visible.
+    filters = await authorize("threads", "read", {"thread_id": thread_id})
+    thread = await server.db.get_thread(thread_id)
+    if thread is not None and not matches(thread["metadata"], filters):
+        raise HTTPException(404, f"Thread {thread_id} not found")
     await server.redis.ping()
 
     async def events():
@@ -96,10 +102,12 @@ class _ProtocolError(Exception):
         self.code = code
 
 
-async def _ensure_thread(thread_id: UUID) -> dict:
+async def _ensure_thread(thread_id: UUID, metadata: dict, filters: dict | None) -> dict:
     thread = await server.db.get_thread(thread_id)
     if thread is None:  # protocol clients may mint the thread id themselves
-        thread = await server.db.create_thread(thread_id, {}, "do_nothing")
+        thread = await server.db.create_thread(thread_id, metadata, "do_nothing")
+    if not matches(thread["metadata"], filters):
+        raise HTTPException(404, f"Thread {thread_id} not found")
     return thread
 
 
@@ -107,7 +115,6 @@ async def _protocol_run_start(thread_id: UUID, params: dict) -> dict:
     if not params.get("assistant_id"):
         raise _ProtocolError("invalid_argument", "run.start requires an assistant_id.")
     assistant = await resolve_assistant(str(params["assistant_id"]))
-    await _ensure_thread(thread_id)
     payload = {
         "input": params.get("input"),
         "config": params.get("config") or {},
@@ -116,6 +123,8 @@ async def _protocol_run_start(thread_id: UUID, params: dict) -> dict:
         "multitask_strategy": params.get("multitaskStrategy") or params.get("multitask_strategy"),
         "protocol": "v2",
     }
+    payload, filters = await authorize_run(thread_id, assistant, payload)
+    await _ensure_thread(thread_id, payload["metadata"], filters)
     return await server.runs.create(thread_id, assistant, payload)
 
 
@@ -126,11 +135,6 @@ async def _protocol_input_respond(thread_id: UUID, params: dict) -> dict:
     thread = await server.db.get_thread(thread_id)
     if thread is None:
         raise _ProtocolError("no_such_run", f"Thread {thread_id} not found")
-    pending = {i.get("id") for items in (thread["interrupts"] or {}).values() for i in items}
-    unknown = [e["interrupt_id"] for e in entries if e["interrupt_id"] not in pending]
-    if unknown:
-        raise _ProtocolError("no_such_interrupt", f"No pending interrupt with id {unknown[0]}")
-
     metadata = thread["metadata"] or {}
     assistant = await resolve_assistant(str(metadata.get("assistant_id") or metadata.get("graph_id") or ""))
     command: dict[str, Any] = {"resume": {e["interrupt_id"]: e.get("response") for e in entries}}
@@ -144,4 +148,12 @@ async def _protocol_input_respond(thread_id: UUID, params: dict) -> dict:
         "metadata": params.get("metadata") or {},
         "protocol": "v2",
     }
+    payload, filters = await authorize_run(thread_id, assistant, payload)
+    if not matches(metadata, filters):  # checked before revealing anything about its interrupts
+        raise _ProtocolError("no_such_run", f"Thread {thread_id} not found")
+
+    pending = {i.get("id") for items in (thread["interrupts"] or {}).values() for i in items}
+    unknown = [e["interrupt_id"] for e in entries if e["interrupt_id"] not in pending]
+    if unknown:
+        raise _ProtocolError("no_such_interrupt", f"No pending interrupt with id {unknown[0]}")
     return await server.runs.create(thread_id, assistant, payload)

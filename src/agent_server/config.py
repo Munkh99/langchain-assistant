@@ -30,6 +30,7 @@ class Settings:
     run_heartbeat_seconds: int = 10
     graceful_shutdown_seconds: int = 30
     env_file: str | None = field(default=None)
+    auth: dict | None = field(default=None)  # langgraph.json "auth" section
 
 
 def load_settings() -> Settings:
@@ -65,4 +66,5 @@ def load_settings() -> Settings:
         run_heartbeat_seconds=int(os.getenv("RUN_HEARTBEAT_SECONDS", "10")),
         graceful_shutdown_seconds=int(os.getenv("GRACEFUL_SHUTDOWN_SECONDS", "30")),
         env_file=env_file,
+        auth=config.get("auth") if isinstance(config.get("auth"), dict) else None,
     )

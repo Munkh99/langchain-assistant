@@ -20,8 +20,6 @@ x-agent-server: &agent-server
 x-agent-env: &agent-env
   DATABASE_URI: postgresql://${POSTGRES_USER:-agent}:${POSTGRES_PASSWORD:-agent}@postgres:5432/${POSTGRES_DB:-agent_server}
   REDIS_URI: redis://redis:6379/0
-  # Read from the shell or .env; empty means no auth (local use only).
-  AGENT_SERVER_API_KEY: ${AGENT_SERVER_API_KEY:-}
 
 services:
   postgres:

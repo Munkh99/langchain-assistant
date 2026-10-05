@@ -15,8 +15,8 @@ x-server: &server
 x-env: &env
   DATABASE_URI: postgresql://e2e:e2e@postgres:5432/e2e
   REDIS_URI: redis://redis:6379/0
-  LANGGRAPH_CONFIG: /graphs/langgraph.json
-  AGENT_SERVER_API_KEY: e2e-key
+  # Per-caller custom auth: clients send `Authorization: Bearer <user>` (tests/graphs/test_auth_handlers.py).
+  LANGGRAPH_CONFIG: /graphs/langgraph_auth.json
   SLOW_STEP_SECONDS: "1"
   # Short leases so crash recovery is observable within a test.
   RUN_LEASE_SECONDS: "5"

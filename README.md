@@ -20,7 +20,20 @@ docker compose up -d --scale api=3 --scale queue=2   # scale out
 - Health check: `GET /ok` (checks Postgres and Redis)
 - Data (threads, runs, checkpoints, long-term memory store) lives in the `pgdata` Docker volume and survives restarts, redeploys and `docker compose down`. It is only deleted by `down -v`. Redis holds nothing that needs a backup.
 
-For anything that isn't local, set `AGENT_SERVER_API_KEY` in `.env` and a real `POSTGRES_PASSWORD`. Clients then send the key in the `x-api-key` header, or as `Authorization: Bearer <key>`.
+Set a real `POSTGRES_PASSWORD` for anything that isn't local. Requests are authenticated by the custom auth in `langgraph.json` (see [Authentication](#authentication)).
+
+### Authentication
+
+Custom auth works exactly as on [LangSmith Deployment](https://docs.langchain.com/langsmith/auth): `langgraph.json` points at a `langgraph_sdk.Auth` instance (`"auth": {"path": "./src/langchain_assistant/auth.py:auth"}`).
+
+- `@auth.authenticate` runs on every request except `/ok`, `/info`, `/docs` and `/openapi.json`. It can take `request`, `path`, `method`, `path_params`, `query_params`, `headers` and `authorization`.
+- The most specific `@auth.on` handler then authorizes each action (`@auth.on.threads.create`, then `@auth.on.threads`, then `@auth.on`). It can add metadata to what's being created, return a metadata filter (`{"owner": id}`, `$eq`, `$contains`) that limits what the caller sees, or return `False` / raise to deny. Runs follow their thread's handlers (`threads.create_run` for new runs). Store handlers rewrite `value["namespace"]`.
+- Resources hidden by a filter return 404, as if they didn't exist.
+- The graph gets the caller in `config["configurable"]`: `langgraph_auth_user`, `langgraph_auth_user_id` and `langgraph_auth_permissions`.
+
+`src/langchain_assistant/auth.py` authenticates per caller: each request carries the end user's own token in `Authorization: Bearer <token>`, which is checked against the identity provider's OIDC userinfo endpoint (`AUTH_USERINFO_URL`). The user's `sub` becomes their identity. It then uses the docs' single-owner pattern: each user only sees their own threads, runs and store items, and the default assistant is readable by everyone.
+
+There is no shared server key. Without an `auth` section in `langgraph.json`, every request is allowed (local use only).
 
 ## Run in development
 
@@ -37,7 +50,7 @@ Any client that talks to `langgraph dev` works unchanged; just point it at the n
 ```python
 from langgraph_sdk import get_client
 
-client = get_client(url="http://localhost:8000", api_key="<AGENT_SERVER_API_KEY>")
+client = get_client(url="http://localhost:8000", headers={"Authorization": f"Bearer {user_access_token}"})
 thread = await client.threads.create()
 async for part in client.runs.stream(
     thread["thread_id"], "langchain_assistant",
@@ -87,7 +100,7 @@ It follows the [official Agent Server](https://docs.langchain.com/langsmith/agen
 
 ### Not supported (yet)
 
-- Crons, webhooks, `threads/copy`, custom auth handlers (`auth` in `langgraph.json`) and TTLs.
+- Crons, webhooks, `threads/copy` and TTLs.
 - The WebSocket transport for event streaming (the default SSE transport works), and the `agent.getTree` / `state.*` / `input.inject` commands.
 - Autoscaling. Scale manually with `--scale`; on Kubernetes, scale `queue` on pending runs yourself.
 - LangSmith Studio's deployment view. Studio still works against `langgraph dev`, and LangSmith tracing works from the server when you set `LANGSMITH_API_KEY` and `LANGSMITH_TRACING=true`.
@@ -99,7 +112,7 @@ It follows the [official Agent Server](https://docs.langchain.com/langsmith/agen
 | `DATABASE_URI` | set by compose | Postgres connection string |
 | `REDIS_URI` | set by compose | Redis connection string |
 | `AGENT_SERVER_MODE` | `all` | `api`, `queue` or `all` (see Architecture) |
-| `AGENT_SERVER_API_KEY` | none | Require this API key on every endpoint except `/ok` and `/info` |
+| `AUTH_USERINFO_URL` | required by `auth.py` | Identity provider's OIDC userinfo endpoint, used to verify callers' bearer tokens |
 | `LANGGRAPH_CONFIG` | `langgraph.json` | Which graphs to serve |
 | `N_JOBS_PER_WORKER` | `10` | Max concurrent runs per queue worker |
 | `RUN_LEASE_SECONDS` | `30` | How long a crashed worker's runs wait before another worker takes them |
@@ -114,11 +127,13 @@ It follows the [official Agent Server](https://docs.langchain.com/langsmith/agen
 ## Layout
 
 - `src/langchain_assistant/agent.py` - deep agent + MCP tools + `docs-researcher` subagent
+- `src/langchain_assistant/auth.py` - who can see what (custom auth handlers)
 - `src/agent_server/` - self-hosted Agent Server (FastAPI + Postgres + Redis)
   - `api/` HTTP layer: `app.py` (startup, modes, middleware), one router per area (`assistants`, `threads`, `runs`, `streaming` for the v2 protocol, `agent_protocol`, `store`), `run_service.py` (enqueue, cancel, wait)
   - `queue/` run execution: `worker.py` (claim, lease, reaper, drain), `executor.py` (runs one graph, records the outcome)
   - `storage/` persistence: `db.py` (tables and queue queries), `redis.py` (client and key names), `streams.py` (Redis Streams event logs)
   - `wire/` formats: `protocol.py` (v2 event protocol), `state.py` (thread state), `serde.py` (JSON)
+  - `auth.py` (custom auth: runs the `langgraph_sdk.Auth` handlers from `langgraph.json`)
   - `config.py`, `graphs.py` (loads the graphs in `langgraph.json`)
 - `langgraph.json` - graphs served by both `langgraph dev` and the agent server
 - `Dockerfile`, `docker-compose.yml`, `deploy/nginx.conf` - production deployment

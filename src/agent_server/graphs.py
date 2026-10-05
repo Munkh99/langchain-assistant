@@ -10,6 +10,26 @@ from langchain_core.runnables import RunnableConfig
 from langgraph.pregel import Pregel
 
 
+def import_export(spec: str, base_dir: Path, module_name: str, what: str) -> Any:
+    """Import ``./path/file.py:attr`` (relative to langgraph.json) or ``package.module:attr``."""
+    path_str, _, attr = spec.rpartition(":")
+    if not path_str or not attr:
+        raise ValueError(f"{what} must look like './path/file.py:attr', got {spec!r}")
+    if path_str.endswith(".py") or "/" in path_str:
+        path = (base_dir / path_str).resolve()
+        module_spec = importlib.util.spec_from_file_location(module_name, path)
+        if module_spec is None or module_spec.loader is None:
+            raise ImportError(f"Cannot import {path}")
+        module = importlib.util.module_from_spec(module_spec)
+        sys.modules[module_name] = module
+        module_spec.loader.exec_module(module)
+    else:
+        if str(base_dir) not in sys.path:
+            sys.path.insert(0, str(base_dir))
+        module = importlib.import_module(path_str)
+    return getattr(module, attr)
+
+
 class GraphRegistry:
     def __init__(self, specs: dict[str, str], base_dir: Path, checkpointer, store):
         self._specs = specs
@@ -38,21 +58,7 @@ class GraphRegistry:
             self._exports[graph_id] = self._import(graph_id, spec)
 
     def _import(self, graph_id: str, spec: str) -> Any:
-        path_str, _, attr = spec.rpartition(":")
-        if not path_str or not attr:
-            raise ValueError(f"Graph '{graph_id}' must look like './path/file.py:attr', got {spec!r}")
-        if path_str.endswith(".py") or "/" in path_str:
-            path = (self._base_dir / path_str).resolve()
-            module_name = f"agent_server_graph_{graph_id}"
-            module_spec = importlib.util.spec_from_file_location(module_name, path)
-            if module_spec is None or module_spec.loader is None:
-                raise ImportError(f"Cannot import graph file {path}")
-            module = importlib.util.module_from_spec(module_spec)
-            sys.modules[module_name] = module
-            module_spec.loader.exec_module(module)
-        else:
-            module = importlib.import_module(path_str)
-        return getattr(module, attr)
+        return import_export(spec, self._base_dir, f"agent_server_graph_{graph_id}", f"Graph '{graph_id}'")
 
     def _bind(self, graph: Any) -> Pregel:
         if not isinstance(graph, Pregel):

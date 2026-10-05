@@ -1,0 +1,344 @@
+"""Custom auth (langgraph.json "auth"), as in https://docs.langchain.com/langsmith/auth."""
+
+import asyncio
+import json
+import socket
+from uuid import uuid4
+
+import httpx
+import pytest
+import pytest_asyncio
+import uvicorn
+from langgraph_sdk import Auth, get_client
+from langgraph_sdk.errors import NotFoundError, PermissionDeniedError
+
+from agent_server.auth import Authorizer, AuthUser, matches
+from conftest import GRAPHS_DIR, PG_URI, REDIS_URI
+
+G = "t"
+
+
+def user(text):
+    return {"messages": [{"role": "user", "content": text}]}
+
+
+# -- unit: users, handler choice, filters ----------------------------------------
+
+
+def test_user_coercion():
+    assert AuthUser.coerce("alice") == {
+        "identity": "alice", "display_name": "alice", "is_authenticated": True, "permissions": [],
+    }
+    u = AuthUser.coerce({"identity": "bob", "permissions": ("a",), "team": "x"})
+    assert (u.identity, u.permissions, u["team"], u.display_name) == ("bob", ["a"], "x", "bob")
+    with pytest.raises(TypeError):
+        AuthUser.coerce({"name": "no identity"})
+
+
+def test_authorizer_validates_auth_object():
+    with pytest.raises(ValueError, match="authenticate"):
+        Authorizer(Auth())
+    auth = Auth()
+
+    @auth.authenticate
+    async def authenticate(cookies: str):
+        return "x"
+
+    with pytest.raises(ValueError, match="unsupported parameter"):
+        Authorizer(auth)
+
+
+async def test_most_specific_handler_wins():
+    auth = Auth()
+    calls = []
+
+    @auth.authenticate
+    async def authenticate(authorization: str):
+        return "u"
+
+    @auth.on
+    async def anything(ctx, value):
+        calls.append("global")
+
+    @auth.on.threads
+    async def threads(ctx, value):
+        calls.append("threads")
+
+    @auth.on.threads.create
+    async def thread_create(ctx, value):
+        calls.append(f"threads.create by {ctx.user.identity} ({ctx.resource}.{ctx.action})")
+        return {"owner": "u"}
+
+    authorizer = Authorizer(auth)
+    me = AuthUser.coerce("u")
+    assert await authorizer.authorize(me, "threads", "create", {}) == {"owner": "u"}
+    await authorizer.authorize(me, "threads", "read", {})
+    await authorizer.authorize(me, "assistants", "read", {})
+    assert calls == ["threads.create by u (threads.create)", "threads", "global"]
+
+
+async def test_false_means_forbidden_and_none_means_everything():
+    auth = Auth()
+
+    @auth.authenticate
+    async def authenticate(authorization: str):
+        return "u"
+
+    @auth.on.threads.delete
+    async def no_deletes(ctx, value):
+        return False
+
+    authorizer = Authorizer(auth)
+    me = AuthUser.coerce("u")
+    with pytest.raises(Auth.exceptions.HTTPException) as err:
+        await authorizer.authorize(me, "threads", "delete", {})
+    assert err.value.status_code == 403
+    assert await authorizer.authorize(me, "threads", "read", {}) is None  # no handler at all
+
+
+@pytest.mark.parametrize(
+    ("metadata", "filters", "expected"),
+    [
+        ({"owner": "a"}, {"owner": "a"}, True),
+        ({"owner": "a"}, {"owner": {"$eq": "b"}}, False),
+        ({}, {"owner": "a"}, False),
+        ({"users": ["a", "b"]}, {"users": {"$contains": "a"}}, True),
+        ({"users": ["a", "b"]}, {"users": {"$contains": ["a", "b"]}}, True),
+        ({"users": ["a"]}, {"users": {"$contains": ["a", "c"]}}, False),
+        ({"users": "a"}, {"users": {"$contains": "a"}}, False),
+        ({"owner": "a", "org": "o"}, {"owner": "a", "org": "x"}, False),
+        ({"owner": "a"}, None, True),
+    ],
+)
+def test_matches(metadata, filters, expected):
+    assert matches(metadata, filters) is expected
+
+
+async def test_sql_filters_match_python_filters(db):
+    rows = [{"owner": "a"}, {"owner": "b"}, {"owner": "a", "users": ["x", "y"]}, {"users": "x"}]
+    for metadata in rows:
+        await db.create_thread(uuid4(), metadata, "raise")
+    for filters in ({"owner": "a"}, {"owner": {"$eq": "b"}}, {"users": {"$contains": "x"}},
+                    {"users": {"$contains": ["x", "y"]}}, {"owner": "a", "users": {"$contains": "y"}}):
+        found = await db.search_threads({"limit": 100}, filters)
+        assert sorted(json.dumps(r["metadata"], sort_keys=True) for r in found) == sorted(
+            json.dumps(m, sort_keys=True) for m in rows if matches(m, filters)
+        ), filters
+        assert await db.count_threads({}, filters) == len(found)
+
+
+# -- API --------------------------------------------------------------------------
+
+
+def free_port() -> int:
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+@pytest_asyncio.fixture
+async def url(db, redis, monkeypatch):
+    monkeypatch.setenv("LANGGRAPH_CONFIG", str(GRAPHS_DIR / "langgraph_auth.json"))
+    monkeypatch.setenv("DATABASE_URI", PG_URI)
+    monkeypatch.setenv("REDIS_URI", REDIS_URI)
+    monkeypatch.setenv("AGENT_SERVER_MODE", "all")
+    monkeypatch.setenv("RUN_HEARTBEAT_SECONDS", "1")
+    monkeypatch.setenv("GRACEFUL_SHUTDOWN_SECONDS", "5")
+    from agent_server.api.app import app
+
+    port = free_port()
+    server = uvicorn.Server(
+        uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning", timeout_graceful_shutdown=1)
+    )
+    task = asyncio.create_task(server.serve())
+    while not server.started:
+        await asyncio.sleep(0.05)
+    yield f"http://127.0.0.1:{port}"
+    server.should_exit = True
+    await task
+
+
+def client_for(url, who):
+    return get_client(url=url, api_key=None, headers={"Authorization": f"Bearer {who}"})
+
+
+@pytest_asyncio.fixture
+async def alice(url):
+    return client_for(url, "alice")
+
+
+@pytest_asyncio.fixture
+async def bob(url):
+    return client_for(url, "bob")
+
+
+@pytest_asyncio.fixture
+async def http(url):
+    async with httpx.AsyncClient(base_url=url, timeout=30) as h:
+        yield h
+
+
+def bearer(who):
+    return {"Authorization": f"Bearer {who}"}
+
+
+async def status_of(call) -> int:
+    """HTTP status of a failing SDK call (some SDK methods raise raw httpx errors)."""
+    try:
+        await call()
+    except (NotFoundError, httpx.HTTPStatusError) as exc:
+        response = getattr(exc, "response", None)
+        return response.status_code if response is not None else 404
+    return 200
+
+
+async def test_requests_need_a_valid_token(http):
+    assert (await http.get("/ok")).status_code == 200
+    assert (await http.get("/info")).status_code == 200
+    resp = await http.post("/threads/search", json={})
+    assert resp.status_code == 401 and resp.json() == {"detail": "Invalid token"}
+    assert (await http.post("/threads/search", json={}, headers={"x-api-key": "alice"})).status_code == 401
+    assert (await http.post("/threads/search", json={}, headers=bearer("mallory"))).status_code == 401
+    assert (await http.post("/threads/search", json={}, headers=bearer("alice"))).status_code == 200
+
+
+async def test_threads_are_private_to_their_owner(alice, bob):
+    thread = await alice.threads.create(metadata={"topic": "x"})
+    tid = thread["thread_id"]
+    assert thread["metadata"] == {"topic": "x", "owner": "alice"}
+    await alice.runs.wait(tid, G, input=user("hi"))
+
+    assert [t["thread_id"] for t in await alice.threads.search()] == [tid]
+    assert await bob.threads.search() == []
+    assert await bob.threads.count() == 0 and await alice.threads.count() == 1
+    for call in (
+        lambda: bob.threads.get(tid),
+        lambda: bob.threads.get_state(tid),
+        lambda: bob.threads.get_history(tid),
+        lambda: bob.threads.update(tid, metadata={"owner": "bob"}),
+        lambda: bob.threads.update_state(tid, {"messages": []}),
+        lambda: bob.threads.delete(tid),
+        lambda: bob.runs.list(tid),
+        lambda: bob.runs.create(tid, G, input=user("hi")),
+        lambda: bob.runs.wait(tid, G, input=user("hi")),
+    ):
+        assert await status_of(call) == 404
+    assert (await alice.threads.get(tid))["metadata"]["owner"] == "alice"
+
+
+async def test_runs_inherit_thread_access(alice, bob, http):
+    tid = (await alice.threads.create())["thread_id"]
+    run = await alice.runs.create(tid, G, input=user("hi"))
+    await alice.runs.join(tid, run["run_id"])
+    rid = run["run_id"]
+    assert run["metadata"]["owner"] == "alice" and "auth_user" not in run["kwargs"]
+    for path, method in (
+        (f"/threads/{tid}/runs/{rid}", "GET"),
+        (f"/threads/{tid}/runs/{rid}/join", "GET"),
+        (f"/threads/{tid}/runs/{rid}/stream", "GET"),
+        (f"/threads/{tid}/runs/{rid}/cancel", "POST"),
+        (f"/threads/{tid}/runs/{rid}", "DELETE"),
+        (f"/runs/{rid}", "GET"),
+        (f"/runs/{rid}", "DELETE"),
+    ):
+        assert (await http.request(method, path, headers=bearer("bob"))).status_code == 404, path
+    assert (await http.post("/runs/search", json={}, headers=bearer("bob"))).json() == []
+    assert [r["run_id"] for r in (await http.post("/runs/search", json={}, headers=bearer("alice"))).json()] == [rid]
+    assert (await alice.runs.get(tid, rid))["status"] == "success"
+
+
+async def test_graph_receives_the_authenticated_user(alice):
+    out = await alice.runs.wait(None, G, input=user("WHO"))  # stateless: temp thread, still owned
+    assert out["messages"][-1]["content"] == "you are alice (alice, team-alice, [])"
+
+
+async def test_run_creating_a_thread_gives_it_an_owner(alice, bob):
+    tid = str(uuid4())
+    await alice.runs.wait(tid, G, input=user("hi"), if_not_exists="create")
+    assert (await alice.threads.get(tid))["metadata"]["owner"] == "alice"
+    with pytest.raises(NotFoundError):
+        await bob.threads.get(tid)
+
+
+async def test_protocol_v2_commands_and_stream_are_authorized(http):
+    tid = str(uuid4())
+    start = {"id": 1, "method": "run.start", "params": {"assistant_id": G, "input": user("ASK")}}
+    assert (await http.post(f"/threads/{tid}/commands", json=start, headers=bearer("alice"))).json()["type"] == "success"
+    thread = (await http.get(f"/threads/{tid}", headers=bearer("alice"))).json()
+    assert thread["metadata"]["owner"] == "alice"
+
+    stolen = (await http.post(f"/threads/{tid}/commands", json={**start, "id": 2}, headers=bearer("bob"))).json()
+    assert stolen["type"] == "error" and stolen["error"] == "no_such_run"
+    respond = {"id": 3, "method": "input.respond", "params": {"interrupt_id": "whatever", "response": "x"}}
+    stolen = (await http.post(f"/threads/{tid}/commands", json=respond, headers=bearer("bob"))).json()
+    assert stolen["type"] == "error" and stolen["error"] == "no_such_run"  # not no_such_interrupt
+    resp = await http.post(f"/threads/{tid}/stream/events", json={"channels": ["lifecycle"]}, headers=bearer("bob"))
+    assert resp.status_code == 404
+
+
+async def test_store_is_isolated_per_user(alice, bob):
+    await alice.store.put_item(["prefs"], "theme", {"v": "dark"})
+    await bob.store.put_item(["prefs"], "theme", {"v": "light"})
+    assert (await alice.store.get_item(["prefs"], "theme"))["value"] == {"v": "dark"}
+    assert (await bob.store.get_item(["prefs"], "theme"))["value"] == {"v": "light"}
+    assert (await alice.store.get_item(["prefs"], "theme"))["namespace"] == ["alice", "prefs"]
+    assert [i["value"] for i in (await bob.store.search_items(["prefs"]))["items"]] == [{"v": "light"}]
+    assert (await alice.store.list_namespaces())["namespaces"] == [["alice", "prefs"]]
+    await bob.store.delete_item(["prefs"], "theme")
+    assert (await alice.store.get_item(["prefs"], "theme"))["value"] == {"v": "dark"}
+
+
+async def test_assistants_follow_their_handlers(alice, url):
+    assert (await alice.assistants.get(G))["graph_id"] == G  # read: open to everyone
+    assert [a["graph_id"] for a in await alice.assistants.search()] == [G]
+    mine = await alice.assistants.create(G, name="mine")
+    assert mine["metadata"]["owner"] == "alice"
+    bob = client_for(url, "bob")
+    with pytest.raises(NotFoundError):  # update falls back to the owner-only global handler
+        await bob.assistants.update(mine["assistant_id"], name="hijacked")
+    with pytest.raises(PermissionDeniedError):  # the delete handler returns False without the permission
+        await alice.assistants.delete(mine["assistant_id"])
+    await client_for(url, "admin").assistants.delete(mine["assistant_id"])
+
+
+# -- the project's own auth.py (per-caller bearer tokens checked with the provider) ----
+
+
+async def test_project_auth_verifies_bearer_tokens_with_the_provider(monkeypatch):
+    from pathlib import Path
+
+    from agent_server.graphs import import_export
+    from starlette.requests import Request
+
+    monkeypatch.setenv("AUTH_USERINFO_URL", "https://idp.example/userinfo")
+    root = Path(__file__).parents[1]
+    module_auth = import_export("./src/langchain_assistant/auth.py:auth", root, "project_auth_under_test", "auth")
+    module = __import__("sys").modules["project_auth_under_test"]
+
+    def provider(request: httpx.Request) -> httpx.Response:
+        assert str(request.url) == "https://idp.example/userinfo"
+        if request.headers["authorization"] == "Bearer good":
+            return httpx.Response(200, json={"sub": "u-1", "email": "a@example.com", "name": "Ann"})
+        return httpx.Response(401)
+
+    monkeypatch.setattr(module, "_provider", httpx.AsyncClient(transport=httpx.MockTransport(provider)))
+    authorizer = Authorizer(module_auth)
+
+    def request(authorization=None):
+        headers = [(b"authorization", authorization.encode())] if authorization else []
+        return Request({"type": "http", "method": "GET", "path": "/threads", "headers": headers, "query_string": b""})
+
+    user_ = await authorizer.authenticate(request("Bearer good"))
+    assert (user_.identity, user_.display_name, user_["email"]) == ("u-1", "Ann", "a@example.com")
+    for bad in (None, "Basic good", "Bearer bad"):
+        with pytest.raises(Auth.exceptions.HTTPException) as err:
+            await authorizer.authenticate(request(bad))
+        assert err.value.status_code == 401
+    # single-owner threads, per-user store, shared default assistant
+    value = {"metadata": {}}
+    assert await authorizer.authorize(user_, "threads", "create", value) == {"owner": "u-1"}
+    assert value["metadata"] == {"owner": "u-1"}
+    assert await authorizer.authorize(user_, "assistants", "read", {"assistant_id": "x"}) is None
+    store_value = {"namespace": ("memories",), "key": "k"}
+    await authorizer.authorize(user_, "store", "get", store_value)
+    assert store_value["namespace"] == ("u-1", "memories")

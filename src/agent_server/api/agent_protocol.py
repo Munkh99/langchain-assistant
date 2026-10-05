@@ -5,7 +5,7 @@ from uuid import UUID
 from fastapi import APIRouter, Body, HTTPException, Request, Response
 
 from .assistants import assistant_schemas
-from .common import resolve_assistant, run_out, server
+from .common import authorize, get_thread_or_404, resolve_assistant, run_out, server
 from .runs import cancel_run, join_run, join_run_stream
 
 router = APIRouter()
@@ -26,12 +26,13 @@ def agent_out(row: dict) -> dict:
 
 @router.post("/agents/search")
 async def search_agents(body: dict = Body(default_factory=dict)):
-    return [agent_out(r) for r in await server.db.search_assistants(body)]
+    filters = await authorize("assistants", "search", body)
+    return [agent_out(r) for r in await server.db.search_assistants(body, filters)]
 
 
 @router.get("/agents/{agent_id}")
 async def get_agent(agent_id: str):
-    return agent_out(await resolve_assistant(agent_id))
+    return agent_out(await resolve_assistant(agent_id, "read"))
 
 
 @router.get("/agents/{agent_id}/schemas")
@@ -49,17 +50,21 @@ async def _run_or_404(run_id: UUID) -> dict:
 
 @router.post("/runs/search")
 async def search_runs(body: dict = Body(default_factory=dict)):
-    return [run_out(r) for r in await server.db.search_runs(body)]
+    filters = await authorize("threads", "search", body)
+    return [run_out(r) for r in await server.db.search_runs(body, filters)]
 
 
 @router.get("/runs/{run_id}")
 async def get_run_top(run_id: UUID):
-    return run_out(await _run_or_404(run_id))
+    run = await _run_or_404(run_id)
+    await get_thread_or_404(run["thread_id"], "read", {"run_id": run_id})
+    return run_out(run)
 
 
 @router.delete("/runs/{run_id}", status_code=204)
 async def delete_run_top(run_id: UUID):
     run = await _run_or_404(run_id)
+    await get_thread_or_404(run["thread_id"], "delete", {"run_id": run_id})
     if await server.runs.is_active(run_id):
         await server.runs.cancel(run_id)
         await server.runs.join(run_id)

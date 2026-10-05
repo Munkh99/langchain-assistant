@@ -40,7 +40,6 @@ async def url(db, redis, monkeypatch):
     monkeypatch.setenv("AGENT_SERVER_MODE", "all")
     monkeypatch.setenv("RUN_HEARTBEAT_SECONDS", "1")
     monkeypatch.setenv("GRACEFUL_SHUTDOWN_SECONDS", "5")
-    monkeypatch.delenv("AGENT_SERVER_API_KEY", raising=False)
     from agent_server.api.app import app
 
     port = free_port()

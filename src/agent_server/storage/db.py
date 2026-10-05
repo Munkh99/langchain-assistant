@@ -97,6 +97,13 @@ def _json(value: Any) -> Jsonb:
     return Jsonb(value, dumps=serde.dumps)
 
 
+def _auth_where(auth_filters: dict | None) -> tuple[list[str], list[Any]]:
+    from ..auth import filter_sql
+
+    where, params = filter_sql(auth_filters)
+    return ["TRUE", *where], params
+
+
 def _order(sort_by: str | None, sort_order: str | None, allowed: set[str], default: str) -> str:
     column = sort_by if sort_by in allowed else default
     direction = "ASC" if (sort_order or "").lower() == "asc" else "DESC"
@@ -201,8 +208,8 @@ class Database:
         )
         return row is not None
 
-    async def search_assistants(self, filters: dict) -> list[dict]:
-        where, params = ["TRUE"], []
+    async def search_assistants(self, filters: dict, auth_filters: dict | None = None) -> list[dict]:
+        where, params = _auth_where(auth_filters)
         if filters.get("graph_id"):
             where.append("graph_id = %s")
             params.append(filters["graph_id"])
@@ -262,8 +269,8 @@ class Database:
         )
         return row is not None
 
-    async def search_threads(self, filters: dict) -> list[dict]:
-        where, params = ["TRUE"], []
+    async def search_threads(self, filters: dict, auth_filters: dict | None = None) -> list[dict]:
+        where, params = _auth_where(auth_filters)
         if filters.get("ids"):
             where.append("thread_id = ANY(%s::uuid[])")
             params.append(filters["ids"])
@@ -287,8 +294,8 @@ class Database:
             (*params, int(filters.get("limit") or 10), int(filters.get("offset") or 0)),
         )
 
-    async def count_threads(self, filters: dict) -> int:
-        where, params = ["TRUE"], []
+    async def count_threads(self, filters: dict, auth_filters: dict | None = None) -> int:
+        where, params = _auth_where(auth_filters)
         if filters.get("status"):
             where.append("status = %s")
             params.append(filters["status"])
@@ -334,8 +341,10 @@ class Database:
     async def get_run_by_id(self, run_id: UUID) -> dict | None:
         return await self._one("SELECT * FROM runs WHERE run_id = %s", (run_id,))
 
-    async def search_runs(self, filters: dict) -> list[dict]:
-        where, params = ["TRUE"], []
+    async def search_runs(self, filters: dict, auth_filters: dict | None = None) -> list[dict]:
+        """Runs are visible when their thread is (runs inherit the thread's access)."""
+        thread_where, params = _auth_where(auth_filters)
+        where = [f"thread_id IN (SELECT thread_id FROM threads WHERE {' AND '.join(thread_where)})"]
         for key in ("thread_id", "assistant_id", "status"):
             if filters.get(key):
                 where.append(f"{key} = %s")

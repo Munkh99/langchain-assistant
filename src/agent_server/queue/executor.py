@@ -21,6 +21,7 @@ from langchain_core.messages import (
 from langgraph.types import Command, Send
 from redis.exceptions import RedisError
 
+from ..auth import AuthUser
 from ..graphs import GraphRegistry
 from ..storage.db import Database
 from ..storage.streams import RunEvents, ThreadEvents
@@ -61,6 +62,13 @@ def build_config(assistant: dict, thread_id: UUID, run_id: UUID, payload: dict) 
         assistant_id=str(assistant["assistant_id"]),
         graph_id=assistant["graph_id"],
     )
+    if payload.get("auth_user"):  # set by the API from custom auth, as on the hosted server
+        user = AuthUser(payload["auth_user"])
+        configurable.update(
+            langgraph_auth_user=user,
+            langgraph_auth_user_id=user.identity,
+            langgraph_auth_permissions=user.permissions,
+        )
     config["configurable"] = configurable
     config["metadata"] = {
         **(base.get("metadata") or {}),

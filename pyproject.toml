@@ -14,6 +14,7 @@ dependencies = [
     "langgraph-checkpoint-postgres>=3.0",
     "psycopg[binary,pool]>=3.2",
     "redis>=5.2",
+    "httpx>=0.27",  # auth.py calls the identity provider
 ]
 
 [project.scripts]

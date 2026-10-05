@@ -1,0 +1,1 @@
+{"dependencies": ["."], "graphs": {"t": "./test_graph.py:graph"}, "auth": {"path": "./test_auth_handlers.py:auth"}}

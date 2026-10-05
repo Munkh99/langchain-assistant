@@ -6,7 +6,8 @@ from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 
 from ..queue.executor import sync_thread
 from ..wire.state import snapshot_to_thread_state
-from .common import _uuid, get_thread_or_404, graph_for_thread, server, thread_out
+from ..auth import matches
+from .common import _uuid, authorize, get_thread_or_404, graph_for_thread, server, thread_out
 
 router = APIRouter()
 
@@ -17,20 +18,24 @@ router = APIRouter()
 @router.post("/threads")
 async def create_thread(body: dict = Body(default_factory=dict)):
     thread_id = _uuid(body["thread_id"], "thread_id") if body.get("thread_id") else uuid4()
-    row = await server.db.create_thread(thread_id, body.get("metadata") or {}, body.get("if_exists") or "raise")
-    if row is None:
+    value = {"thread_id": thread_id, "metadata": body.get("metadata") or {}, "if_exists": body.get("if_exists") or "raise"}
+    filters = await authorize("threads", "create", value)
+    row = await server.db.create_thread(thread_id, value["metadata"], value["if_exists"])
+    if row is None or not matches(row["metadata"], filters):  # never hand back someone else's thread
         raise HTTPException(409, f"Thread {thread_id} already exists")
     return thread_out(row)
 
 
 @router.post("/threads/search")
 async def search_threads(body: dict = Body(default_factory=dict)):
-    return [thread_out(r) for r in await server.db.search_threads(body)]
+    filters = await authorize("threads", "search", body)
+    return [thread_out(r) for r in await server.db.search_threads(body, filters)]
 
 
 @router.post("/threads/count")
 async def count_threads(body: dict = Body(default_factory=dict)):
-    return await server.db.count_threads(body)
+    filters = await authorize("threads", "search", body)
+    return await server.db.count_threads(body, filters)
 
 
 @router.get("/threads/{thread_id}")
@@ -40,14 +45,15 @@ async def get_thread(thread_id: UUID):
 
 @router.patch("/threads/{thread_id}")
 async def patch_thread(thread_id: UUID, body: dict = Body(...)):
-    await get_thread_or_404(thread_id)
-    row = await server.db.update_thread(thread_id, metadata_patch=body.get("metadata") or {})
+    value = {"metadata": body.get("metadata") or {}}
+    await get_thread_or_404(thread_id, "update", value)
+    row = await server.db.update_thread(thread_id, metadata_patch=value["metadata"])
     return thread_out(row)
 
 
 @router.delete("/threads/{thread_id}", status_code=204)
 async def delete_thread(thread_id: UUID):
-    await get_thread_or_404(thread_id)
+    await get_thread_or_404(thread_id, "delete")
     for run in await server.db.active_runs(thread_id):
         await server.runs.cancel(run["run_id"])
     await server.graphs.checkpointer.adelete_thread(str(thread_id))
@@ -80,7 +86,7 @@ async def post_thread_state_at(thread_id: UUID, body: dict = Body(...)):
 
 @router.post("/threads/{thread_id}/state")
 async def update_thread_state(thread_id: UUID, body: dict = Body(...)):
-    thread = await get_thread_or_404(thread_id)
+    thread = await get_thread_or_404(thread_id, "update")
     graph = await graph_for_thread(thread)
     if graph is None:
         raise HTTPException(400, "Thread has no graph yet; start a run first")

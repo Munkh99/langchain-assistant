@@ -9,6 +9,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from langgraph.store.postgres.aio import AsyncPostgresStore
 from redis.asyncio import Redis
 
+from ..auth import Authorizer, current_user, matches
 from ..config import Settings
 from ..graphs import GraphRegistry
 from ..queue.worker import QueueWorker
@@ -44,6 +45,7 @@ class Server:
     thread_events: ThreadEvents
     store: AsyncPostgresStore
     worker: QueueWorker | None = None
+    auth: Authorizer | None = None  # custom auth from langgraph.json, if configured
 
 
 server = Server()
@@ -97,25 +99,70 @@ def run_out(row: dict) -> dict:
         "updated_at": row["updated_at"],
         "status": row["status"],
         "metadata": row["metadata"],
-        "kwargs": row["kwargs"],
+        "kwargs": {k: v for k, v in row["kwargs"].items() if k != "auth_user"},
         "multitask_strategy": row["multitask_strategy"],
     }
 
 
-async def resolve_assistant(assistant_id: str) -> dict:
-    """Accept either an assistant UUID or a graph id (as `langgraph dev` does)."""
+async def authorize(resource: str, action: str, value: dict) -> dict | None:
+    """Run the custom auth handler for this action; returns its metadata filter, if any.
+
+    Handlers may mutate ``value`` (add ``metadata``, rewrite ``namespace``), so use it afterwards.
+    """
+    if server.auth is None:
+        return None
+    return await server.auth.authorize(current_user(), resource, action, value)
+
+
+async def resolve_assistant(assistant_id: str, action: str | None = None, value: dict | None = None) -> dict:
+    """Accept either an assistant UUID or a graph id (as `langgraph dev` does).
+
+    With ``action``, the caller must also pass the assistants handler for it; the
+    handler sees (and may mutate) ``value``.
+    """
     if assistant_id in server.graphs.graph_ids:
         row = await server.db.get_assistant(system_assistant_id(assistant_id))
     else:
         row = await server.db.get_assistant(_uuid(assistant_id, "assistant_id"))
-    if row is None:
+    filters = None
+    if action is not None:
+        value = value if value is not None else {}
+        value["assistant_id"] = row["assistant_id"] if row else assistant_id
+        filters = await authorize("assistants", action, value)
+    if row is None or not matches(row["metadata"], filters):
         raise HTTPException(404, f"Assistant {assistant_id} not found")
     return row
 
 
-async def get_thread_or_404(thread_id: UUID) -> dict:
+async def authorize_run(thread_id: UUID | None, assistant: dict, body: dict) -> tuple[dict, dict | None]:
+    """``threads.create_run``: returns the run request with the handler's metadata, and its thread filter."""
+    value = {
+        "thread_id": thread_id,
+        "assistant_id": assistant["assistant_id"],
+        "run_id": body.get("run_id"),
+        "status": "pending",
+        "metadata": body.get("metadata") or {},
+        "prevent_insert_if_inflight": body.get("multitask_strategy") == "reject",
+        "multitask_strategy": body.get("multitask_strategy") or "enqueue",
+        "if_not_exists": body.get("if_not_exists") or "reject",
+        "after_seconds": body.get("after_seconds") or 0,
+        "kwargs": body,
+    }
+    filters = await authorize("threads", "create_run", value)
+    return {**body, "metadata": value["metadata"]}, filters
+
+
+async def get_thread_or_404(thread_id: UUID, action: str = "read", value: dict | None = None) -> dict:
+    """Load a thread the caller may perform ``action`` on; others get 404, as if it didn't exist.
+
+    Runs inherit their thread's access, so run endpoints authorize through here too.
+    The handler sees (and may mutate) ``value``.
+    """
+    value = value if value is not None else {}
+    value["thread_id"] = thread_id
+    filters = await authorize("threads", action, value)
     row = await server.db.get_thread(thread_id)
-    if row is None:
+    if row is None or not matches(row["metadata"], filters):
         raise HTTPException(404, f"Thread {thread_id} not found")
     return row
 

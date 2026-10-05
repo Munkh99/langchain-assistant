@@ -4,7 +4,17 @@ from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Body, HTTPException, Request, Response
 
-from .common import _uuid, get_thread_or_404, resolve_assistant, run_out, run_result, server, stream_response
+from ..auth import matches
+from .common import (
+    _uuid,
+    authorize_run,
+    get_thread_or_404,
+    resolve_assistant,
+    run_out,
+    run_result,
+    server,
+    stream_response,
+)
 
 router = APIRouter()
 
@@ -12,11 +22,15 @@ router = APIRouter()
 # -- runs ---------------------------------------------------------------------
 
 
-async def _prepare_thread(thread_id: UUID, body: dict) -> None:
-    if await server.db.get_thread(thread_id) is None:
+async def _prepare_thread(thread_id: UUID, body: dict, filters: dict | None) -> None:
+    thread = await server.db.get_thread(thread_id)
+    if thread is None:
         if body.get("if_not_exists") != "create":
             raise HTTPException(404, f"Thread {thread_id} not found")
-        await server.db.create_thread(thread_id, {}, "do_nothing")
+        # A thread created for the run carries the run's (auth) metadata, so its creator can see it.
+        thread = await server.db.create_thread(thread_id, body.get("metadata") or {}, "do_nothing")
+    if not matches(thread["metadata"], filters):
+        raise HTTPException(404, f"Thread {thread_id} not found")
 
 
 async def _create_run(thread_id: UUID | None, body: dict) -> dict:
@@ -26,13 +40,14 @@ async def _create_run(thread_id: UUID | None, body: dict) -> dict:
     if not assistant_id and len(server.graphs.graph_ids) == 1:
         assistant_id = server.graphs.graph_ids[0]
     assistant = await resolve_assistant(str(assistant_id or ""))
+    body, filters = await authorize_run(thread_id, assistant, body)
     temporary = False
     if thread_id is None:  # stateless run on a throwaway thread
         thread_id = uuid4()
-        await server.db.create_thread(thread_id, {}, "raise")
+        await server.db.create_thread(thread_id, body.get("metadata") or {}, "raise")
         temporary = (body.get("on_completion") or "delete") == "delete"
     else:
-        await _prepare_thread(thread_id, body)
+        await _prepare_thread(thread_id, body, filters)
     return await server.runs.create(thread_id, assistant, body, temporary=temporary)
 
 
@@ -89,6 +104,7 @@ async def list_runs(thread_id: UUID, limit: int = 10, offset: int = 0, status: s
 
 @router.get("/threads/{thread_id}/runs/{run_id}")
 async def get_run(thread_id: UUID, run_id: UUID):
+    await get_thread_or_404(thread_id, "read", {"run_id": run_id})
     run = await server.db.get_run(thread_id, run_id)
     if run is None:
         raise HTTPException(404, f"Run {run_id} not found")
@@ -97,6 +113,7 @@ async def get_run(thread_id: UUID, run_id: UUID):
 
 @router.delete("/threads/{thread_id}/runs/{run_id}", status_code=204)
 async def delete_run(thread_id: UUID, run_id: UUID):
+    await get_thread_or_404(thread_id, "delete", {"run_id": run_id})
     run = await server.db.get_run(thread_id, run_id)
     if run is None:
         raise HTTPException(404, f"Run {run_id} not found")
@@ -110,6 +127,7 @@ async def delete_run(thread_id: UUID, run_id: UUID):
 async def cancel_run(thread_id: UUID, run_id: UUID, wait: bool = False, action: str = "interrupt"):
     if action not in ("interrupt", "rollback"):
         raise HTTPException(422, "action must be 'interrupt' or 'rollback'")
+    await get_thread_or_404(thread_id, "update", {"run_id": run_id, "action": action})
     run = await server.db.get_run(thread_id, run_id)
     if run is None:
         raise HTTPException(404, f"Run {run_id} not found")
@@ -121,6 +139,7 @@ async def cancel_run(thread_id: UUID, run_id: UUID, wait: bool = False, action: 
 
 @router.get("/threads/{thread_id}/runs/{run_id}/join")
 async def join_run(thread_id: UUID, run_id: UUID):
+    await get_thread_or_404(thread_id, "read", {"run_id": run_id})
     if await server.db.get_run(thread_id, run_id) is None:
         raise HTTPException(404, f"Run {run_id} not found")
     await server.runs.join(run_id)
@@ -129,6 +148,7 @@ async def join_run(thread_id: UUID, run_id: UUID):
 
 @router.get("/threads/{thread_id}/runs/{run_id}/stream")
 async def join_run_stream(thread_id: UUID, run_id: UUID, request: Request, cancel_on_disconnect: bool = False):
+    await get_thread_or_404(thread_id, "read", {"run_id": run_id})
     run = await server.db.get_run(thread_id, run_id)
     if run is None:
         raise HTTPException(404, f"Run {run_id} not found")

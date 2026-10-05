@@ -19,7 +19,7 @@ pytestmark = pytest.mark.e2e
 
 COMPOSE = ["docker", "compose", "-f", str(Path(__file__).parent / "compose.yml")]
 LB, API1, API2 = "http://localhost:8100", "http://localhost:8101", "http://localhost:8102"
-KEY = "e2e-key"
+AUTH = {"Authorization": "Bearer alice"}  # per-caller token, see tests/graphs/test_auth_handlers.py
 G = "t"
 
 
@@ -61,11 +61,11 @@ def all_workers_up():
 
 
 def client(url: str = LB):
-    return get_client(url=url, api_key=KEY)
+    return get_client(url=url, api_key=None, headers=AUTH)
 
 
 def http(url: str = LB) -> httpx.AsyncClient:
-    return httpx.AsyncClient(base_url=url, timeout=120, headers={"x-api-key": KEY})
+    return httpx.AsyncClient(base_url=url, timeout=120, headers=AUTH)
 
 
 def user(text: str) -> dict:
@@ -137,6 +137,17 @@ async def test_auth_required():
     async with httpx.AsyncClient(base_url=LB) as h:
         assert (await h.post("/threads/search", json={})).status_code == 401
         assert (await h.get("/ok")).status_code == 200
+
+
+async def test_each_caller_sees_only_their_threads_across_replicas():
+    alice = client(API1)
+    bob = get_client(url=API2, api_key=None, headers={"Authorization": "Bearer bob"})
+    thread_id = (await alice.threads.create())["thread_id"]
+    # The caller is stored with the run, so the queue container's graph sees it too.
+    assert last_ai(await alice.runs.wait(thread_id, G, input=user("WHO"))) == "you are alice (alice, team-alice, [])"
+    assert thread_id not in [t["thread_id"] for t in await bob.threads.search(limit=100)]
+    async with httpx.AsyncClient(base_url=API2, headers={"Authorization": "Bearer bob"}) as h:
+        assert (await h.get(f"/threads/{thread_id}")).status_code == 404
 
 
 async def test_sdk_surface_through_load_balancer():
