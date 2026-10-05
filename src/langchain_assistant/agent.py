@@ -53,8 +53,11 @@ async def _get_model():
         # output_version="v1" puts reasoning into message.content as a
         # {"type": "reasoning"} block so Studio / chat UIs can render it;
         # otherwise it only lives in additional_kwargs["reasoning_content"].
+        # The client defaults to 1024 output tokens, and reasoning counts toward them:
+        # long thinking (especially in Mongolian, ~several tokens per word) got cut off mid-way.
+        max_tokens = int(os.getenv("NVIDIA_MAX_TOKENS", "16384"))
         _model = await asyncio.to_thread(
-            ChatNVIDIA, model=model_name, output_version="v1"
+            ChatNVIDIA, model=model_name, max_tokens=max_tokens, output_version="v1"
         )
     return _model
 
