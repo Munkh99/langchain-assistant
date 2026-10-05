@@ -5,6 +5,7 @@ import os
 import warnings
 
 from deepagents import create_deep_agent
+from deepagents.backends import CompositeBackend, StateBackend, StoreBackend
 from langchain_mcp_adapters.client import MultiServerMCPClient
 from langchain_nvidia_ai_endpoints import ChatNVIDIA
 
@@ -26,7 +27,9 @@ Always ground your answers in the official documentation:
 - For multi-part questions, plan with `write_todos` and delegate focused research to subagents.
 
 Answer with working, up-to-date code examples and cite the documentation URLs you used.
-If the docs do not cover something, say so instead of guessing."""
+If the docs do not cover something, say so instead of guessing.
+
+Files under `/memories/` are kept across conversations with this user; everything else lasts for this conversation only."""
 
 
 _tools = None
@@ -56,6 +59,21 @@ async def _get_model():
     return _model
 
 
+def _memories_namespace(runtime) -> tuple[str, ...]:
+    """One store namespace per authenticated user; shared when the server runs without auth."""
+    user = runtime.server_info.user if runtime.server_info else None
+    return (user.identity if user else "anonymous", "memories")
+
+
+def _backend() -> CompositeBackend:
+    # Scratch files live in the thread's state (checkpointed to Postgres); /memories/ in the
+    # Postgres store, so it outlives the thread.
+    return CompositeBackend(
+        default=StateBackend(),
+        routes={"/memories/": StoreBackend(namespace=_memories_namespace)},
+    )
+
+
 async def make_graph():
     """Graph factory used by `langgraph dev` (see langgraph.json)."""
     tools = await _get_tools()
@@ -64,6 +82,7 @@ async def make_graph():
         model=await _get_model(),
         tools=tools,
         system_prompt=SYSTEM_PROMPT,
+        backend=_backend(),
         subagents=[
             {
                 "name": "docs-researcher",
