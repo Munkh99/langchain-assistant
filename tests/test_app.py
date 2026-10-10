@@ -4,7 +4,7 @@ import asyncio
 import dataclasses
 import json
 import socket
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import httpx
 import pytest
@@ -41,6 +41,7 @@ async def url(db, redis, monkeypatch):
     monkeypatch.setenv("AGENT_SERVER_MODE", "all")
     monkeypatch.setenv("RUN_HEARTBEAT_SECONDS", "1")
     monkeypatch.setenv("GRACEFUL_SHUTDOWN_SECONDS", "5")
+    monkeypatch.setenv("CRON_SCHEDULER_SLEEP_TIME", "3600")  # tests tick the scheduler themselves
     from agent_server.api.app import app
 
     port = free_port()
@@ -308,6 +309,229 @@ async def test_info_reports_host(http):
     assert info["host"] == {"kind": "self-hosted", "project_id": None, "host_revision_id": None,
                             "revision_id": None, "tenant_id": None}
     assert {"langsmith_tracing_replicas", "langsmith_tracing_session_on_runs"} <= set(info["flags"])
+
+
+# -- run options ------------------------------------------------------------------
+
+
+async def test_after_seconds_delays_the_run(client):
+    tid = (await client.threads.create())["thread_id"]
+    run = await client.runs.create(tid, G, input=user("hi"), after_seconds=2)
+    await asyncio.sleep(1)
+    assert (await client.runs.get(tid, run["run_id"]))["status"] == "pending"
+    await client.runs.join(tid, run["run_id"])
+    assert (await client.runs.get(tid, run["run_id"]))["status"] == "success"
+
+
+async def test_request_headers_stay_out_of_the_run_config_by_default(http):
+    # As langgraph dev 0.16 behaves: without http.configurable_headers, only langsmith-trace passes.
+    tid = (await http.post("/threads", json={})).json()["thread_id"]
+    headers = {"x-request-source": "ui", "user-agent": "tests", "langsmith-trace": "20260101T000000000000Zabc"}
+    run = (await http.post(f"/threads/{tid}/runs", json={"assistant_id": G, "input": user("hi")}, headers=headers)).json()
+    configurable = run["kwargs"]["config"]["configurable"]
+    assert configurable["langsmith-trace"] == "20260101T000000000000Zabc"
+    assert not {"x-request-source", "user-agent"} & set(configurable)
+
+
+def test_configurable_headers_follow_the_http_config():
+    from agent_server.wire.headers import configurable_headers
+
+    headers = {"x-request-source": "ui", "x-api-key": "secret", "x-secret-token": "s", "user-agent": "tests",
+               "accept-language": "mn", "authorization": "Bearer t",
+               "langsmith-trace": "t1", "baggage": "langsmith-metadata=%7B%22a%22%3A1%7D,langsmith-tags=x%2Cy,langsmith-project=p"}
+    # Matched against langgraph dev 0.16 with this http.configurable_headers:
+    out = configurable_headers(headers, {"includes": ["x-*", "accept-language"], "excludes": ["x-secret-*"]})
+    assert out == {"x-request-source": "ui", "accept-language": "mn", "langsmith-trace": "t1",
+                   "langsmith-metadata": {"a": 1}, "langsmith-tags": ["x", "y"], "langsmith-project": "p"}
+    assert configurable_headers(headers, None) == {k: v for k, v in out.items() if k.startswith("langsmith")}
+
+
+async def test_wait_cancels_the_run_on_disconnect_when_asked(url, client):
+    tid = (await client.threads.create())["thread_id"]
+    body = {"assistant_id": G, "input": user("SLOW"), "on_disconnect": "cancel"}
+    async with httpx.AsyncClient(base_url=url, timeout=0.5) as impatient:
+        with pytest.raises(httpx.ReadTimeout):
+            await impatient.post(f"/threads/{tid}/runs/wait", json=body)
+    run = (await client.runs.list(tid))[0]
+    await client.runs.join(tid, run["run_id"])
+    assert (await client.runs.get(tid, run["run_id"]))["status"] == "interrupted"
+
+
+async def test_wait_keeps_the_connection_alive_while_the_run_executes(http, client, monkeypatch):
+    from agent_server.api import common
+
+    monkeypatch.setattr(common, "WAIT_HEARTBEAT_SECONDS", 0.2)
+    tid = (await client.threads.create())["thread_id"]
+    resp = await http.post(f"/threads/{tid}/runs/wait", json={"assistant_id": G, "input": user("SLOW")})
+    assert resp.content.startswith(b"\n\n")  # a newline per heartbeat during the ~3 s run
+    assert resp.json()["steps"] == list(range(1, 11))  # leading whitespace is valid JSON
+
+
+async def test_history_get_reads_limit_and_before(http, client):
+    tid = (await client.threads.create())["thread_id"]
+    await client.runs.wait(tid, G, input=user("hi"))
+    assert len((await http.get(f"/threads/{tid}/history")).json()) == 1  # langgraph-api's default
+    everything = [s["checkpoint"]["checkpoint_id"] for s in (await http.get(f"/threads/{tid}/history?limit=10")).json()]
+    older = (await http.get(f"/threads/{tid}/history", params={"limit": 10, "before": everything[0]})).json()
+    assert [s["checkpoint"]["checkpoint_id"] for s in older] == everything[1:]
+
+
+# -- webhooks -----------------------------------------------------------------------
+
+
+@pytest_asyncio.fixture
+async def receiver():
+    """A local endpoint that records the webhooks it gets."""
+    from starlette.applications import Starlette
+    from starlette.responses import Response
+    from starlette.routing import Route
+
+    received = []
+
+    async def hook(request):
+        received.append({"headers": dict(request.headers), "body": await request.json()})
+        return Response(status_code=204)
+
+    port = free_port()
+    hook_server = uvicorn.Server(
+        uvicorn.Config(Starlette(routes=[Route("/hook", hook, methods=["POST"])]), host="127.0.0.1", port=port, log_level="warning")
+    )
+    task = asyncio.create_task(hook_server.serve())
+    while not hook_server.started:
+        await asyncio.sleep(0.05)
+    yield f"http://127.0.0.1:{port}/hook", received
+    hook_server.should_exit = True
+    await task
+
+
+async def test_webhook_is_called_when_the_run_ends(client, http, receiver):
+    hook_url, received = receiver
+    tid = (await client.threads.create())["thread_id"]
+    run = await client.runs.create(tid, G, input=user("hi"), webhook=hook_url)
+    await client.runs.join(tid, run["run_id"])
+    for _ in range(50):
+        if received:
+            break
+        await asyncio.sleep(0.1)
+    (call,) = received
+    body = call["body"]
+    assert (body["run_id"], body["thread_id"], body["status"]) == (run["run_id"], tid, "success")
+    assert body["values"]["messages"][-1]["content"] == "PONG from the fake model"
+    assert {"run_started_at", "run_ended_at", "webhook_sent_at", "kwargs", "metadata"} <= set(body)
+    assert call["headers"]["x-hook-secret"] == "s3cret"  # webhooks.headers in langgraph.json
+    blocked = await http.post(f"/threads/{tid}/runs", json={"assistant_id": G, "webhook": "http://169.254.169.254/x"})
+    assert blocked.status_code == 422
+
+
+# -- MCP --------------------------------------------------------------------------
+
+MCP_HEADERS = {"accept": "application/json, text/event-stream"}
+
+
+def rpc(method, id_=1, **params):
+    return {"jsonrpc": "2.0", "id": id_, "method": method, "params": params}
+
+
+async def test_mcp_protocol(http):
+    init = (await http.post("/mcp", json=rpc("initialize", protocolVersion="2025-06-18"), headers=MCP_HEADERS)).json()
+    assert init["result"]["protocolVersion"] == "2025-06-18"
+    assert init["result"]["capabilities"] == {"tools": {"listChanged": False}}
+    notification = {"jsonrpc": "2.0", "method": "notifications/initialized"}
+    assert (await http.post("/mcp", json=notification, headers=MCP_HEADERS)).status_code == 202
+    tools = (await http.post("/mcp", json=rpc("tools/list"), headers=MCP_HEADERS)).json()["result"]["tools"]
+    assert [t["name"] for t in tools] == [G]
+    assert tools[0]["inputSchema"]["properties"]["messages"]["type"] == "string"  # messages simplified for LLMs
+    unknown = (await http.post("/mcp", json=rpc("tools/call", name="nope"), headers=MCP_HEADERS)).json()
+    assert unknown["error"]["code"] == -32602
+    assert (await http.post("/mcp", json=rpc("bogus"), headers=MCP_HEADERS)).json()["error"]["code"] == -32601
+    assert (await http.get("/mcp")).status_code == 405 and (await http.delete("/mcp")).status_code == 404
+    assert (await http.post("/mcp", json=rpc("ping"))).status_code == 400  # no Accept header
+
+
+async def test_mcp_client_calls_the_agent_as_a_tool(url):
+    from langchain_mcp_adapters.client import MultiServerMCPClient
+
+    mcp = MultiServerMCPClient({"agent": {"url": f"{url}/mcp", "transport": "streamable_http"}})
+    (tool,) = await mcp.get_tools()
+    assert tool.name == G
+    out = await tool.ainvoke({"messages": "hi"})
+    assert "PONG from the fake model" in str(out)
+
+
+# -- crons --------------------------------------------------------------------------
+
+CRON_FIELDS = {"cron_id", "assistant_id", "thread_id", "user_id", "end_time", "schedule", "timezone", "payload",
+               "next_run_date", "metadata", "on_run_completed", "enabled", "created_at", "updated_at"}
+
+
+def utc(value: str):
+    from datetime import datetime
+
+    return datetime.fromisoformat(value)
+
+
+async def test_cron_endpoints(client, http):
+    from datetime import UTC, datetime, timedelta
+
+    cron = await client.crons.create(G, schedule="*/5 * * * *", input=user("hi"), metadata={"k": 1})
+    assert set(cron) == CRON_FIELDS
+    assert (cron["thread_id"], cron["on_run_completed"], cron["enabled"], cron["metadata"]) == (None, "delete", True, {"k": 1})
+    assert cron["payload"]["config"]["configurable"]["cron_id"] == cron["cron_id"]
+    assert datetime.now(UTC) < utc(cron["next_run_date"]) <= datetime.now(UTC) + timedelta(minutes=5)
+
+    tid = (await client.threads.create())["thread_id"]
+    daily = await client.crons.create_for_thread(tid, G, schedule="0 9 * * *", timezone="Asia/Ulaanbaatar")
+    assert (daily["thread_id"], daily["on_run_completed"]) == (tid, None)
+    assert utc(daily["next_run_date"]).astimezone(UTC).hour == 1  # 09:00 in Ulaanbaatar
+
+    assert len(await client.crons.search(assistant_id=cron["assistant_id"])) == 2
+    assert [c["cron_id"] for c in await client.crons.search(thread_id=tid)] == [daily["cron_id"]]
+    assert await client.crons.count() == 2
+    page = await http.post("/runs/crons/search", json={"limit": 1, "select": ["cron_id", "schedule"]})
+    assert page.headers["x-pagination-next"] == "1" and set(page.json()[0]) == {"cron_id", "schedule"}
+    assert (await http.get(f"/runs/crons/{cron['cron_id']}")).json()["schedule"] == "*/5 * * * *"
+
+    updated = await client.crons.update(cron["cron_id"], schedule="0 0 * * *", enabled=False, metadata={"m": 2})
+    assert (updated["schedule"], updated["enabled"], updated["metadata"]) == ("0 0 * * *", False, {"k": 1, "m": 2})
+    assert utc(updated["next_run_date"]).astimezone(UTC).hour == 0
+    assert updated["payload"]["config"]["configurable"]["cron_id"] == cron["cron_id"]
+    assert (await http.patch(f"/runs/crons/{cron['cron_id']}", json={})).status_code == 400
+
+    await client.crons.delete(cron["cron_id"])
+    assert (await http.get(f"/runs/crons/{cron['cron_id']}")).status_code == 404
+    assert (await http.delete(f"/runs/crons/{cron['cron_id']}")).status_code == 404
+    bad = {"assistant_id": G, "schedule": "every day"}
+    assert (await http.post("/runs/crons", json=bad)).status_code == 422
+    assert (await http.post("/runs/crons", json={**bad, "schedule": "* * * * *", "timezone": "Mars/Base"})).status_code == 422
+    assert (await http.post(f"/threads/{uuid4()}/runs/crons", json={**bad, "schedule": "* * * * *"})).status_code == 404
+
+
+async def test_due_crons_start_runs(client, db):
+    from datetime import UTC, datetime
+
+    from agent_server.api.common import server
+
+    tid = (await client.threads.create())["thread_id"]
+    on_thread = await client.crons.create_for_thread(tid, G, schedule="* * * * *", input=user("hi"), metadata={"src": "cron"})
+    stateless = await client.crons.create(G, schedule="* * * * *", input=user("hi"))
+    disabled = await client.crons.create(G, schedule="* * * * *", input=user("hi"), enabled=False)
+    ended = await client.crons.create(G, schedule="* * * * *", input=user("hi"), end_time=datetime(2020, 1, 1, tzinfo=UTC))
+    async with db.pool.connection() as conn:  # make them all due now
+        await conn.execute("UPDATE crons SET next_run_date = now() - interval '1 second'")
+    due = datetime.now(UTC)
+
+    assert await server.crons.tick() == 2
+    runs = await client.runs.list(tid)
+    assert len(runs) == 1 and runs[0]["metadata"]["src"] == "cron"
+    assert runs[0]["kwargs"]["config"]["configurable"]["cron_id"] == on_thread["cron_id"]
+    await client.runs.join(tid, runs[0]["run_id"])
+    assert (await client.runs.get(tid, runs[0]["run_id"]))["status"] == "success"
+    async with db.pool.connection() as conn:
+        cur = await conn.execute("SELECT cron_id, next_run_date > %s AS later FROM crons", (due,))  # moved on
+        rows = {r["cron_id"]: r for r in await cur.fetchall()}
+    assert rows[UUID(on_thread["cron_id"])]["later"] and rows[UUID(stateless["cron_id"])]["later"]
+    assert not rows[UUID(disabled["cron_id"])]["later"] and not rows[UUID(ended["cron_id"])]["later"]
+    assert await server.crons.tick() == 0  # nothing due any more
 
 
 # -- endpoints langgraph dev has ----------------------------------------------------

@@ -74,7 +74,9 @@ The same applies to `useStream` from `@langchain/langgraph-sdk/react` and to [Ag
 |---|---|
 | Assistants | create, get, search, count, patch, delete, graph, schemas, subgraphs, versions, set latest version. One default assistant is created per graph. |
 | Threads | create, get, search (`select`, pagination headers), count, patch, delete, copy, state (GET/POST), state at checkpoint, history, TTL |
-| Runs | background (`/runs`), `/runs/stream`, `/runs/wait`, `/runs/batch`, list, get, delete, cancel one or many (interrupt/rollback), join, join stream. Works on a thread or stateless. |
+| Runs | background (`/runs`), `/runs/stream`, `/runs/wait`, `/runs/batch`, list, get, delete, cancel one or many (interrupt/rollback), join, join stream. Works on a thread or stateless. `after_seconds`, `webhook`, `on_disconnect`. `/wait` and `/join` send a newline every 5 s while the run executes, so load balancers don't drop long runs. |
+| Crons | create (on a thread or stateless), get, search, count, update, delete. Queue workers start due runs, as the cron's creator. |
+| MCP | `POST /mcp` (Streamable HTTP): each assistant is a tool. Turn off with `http.disable_mcp`. |
 | Streaming (legacy runs API) | `values`, `updates`, `messages-tuple`, `messages` (legacy), `custom`, `debug`, `tasks`, `checkpoints`, `events`, subgraphs. Clients can reconnect with `Last-Event-ID`. |
 | Event streaming protocol (what `useStream` in `@langchain/react` ≥ 1.0 uses) | `POST /threads/{id}/stream/events` (SSE with channel/namespace filters, `since` resume) and `POST /threads/{id}/commands` (`run.start`, `input.respond`). Channels: `values`, `messages` (content blocks), `tools`, `lifecycle`, `input`, `checkpoints`, `updates`, `custom`. |
 | Human-in-the-loop | `interrupt()` + `Command(resume=...)`, `interrupt_before`/`interrupt_after` |
@@ -121,9 +123,17 @@ Set in `langgraph.json`, as on [LangSmith Deployment](https://docs.langchain.com
 - **Store items** use the store's built-in TTL: `ttl` on put, `refresh_ttl` on get/search.
 - Without these sections nothing expires, and data grows forever.
 
+### `langgraph.json` options
+
+Besides `graphs`, `env`, `auth`, `checkpointer.ttl` and `store` (`index`, `ttl`), the server reads:
+
+- `http.configurable_headers`: `{"includes": ["x-*"], "excludes": [...]}`. Request headers matching it are copied into the run's `config["configurable"]`. Without it, none are (only `langsmith-trace`, so traces nest). Credentials never are.
+- `http.disable_mcp`, `http.disable_webhooks`.
+- `webhooks`: `url` policy (`allowed_domains`, `allowed_ports`, `require_https`, `disable_loopback` (default true), `disable_private_ips`, `max_url_length`), `headers` sent with every call, `allowed_fields`. Cloud metadata endpoints, link-local and reserved ranges and `*.svc.cluster.local` are always refused.
+
 ### Not supported (yet)
 
-- Crons, webhooks, and the `/mcp` and `/a2a` endpoints.
+- The `/a2a` endpoint.
 - The WebSocket transport for event streaming (the default SSE transport works), and the `agent.getTree` / `state.*` / `input.inject` commands.
 - Autoscaling. Scale manually with `--scale`; on Kubernetes, scale `queue` on pending runs yourself.
 - LangSmith Studio's deployment view. Studio still works against `langgraph dev`, and LangSmith tracing works from the server when you set `LANGSMITH_API_KEY` and `LANGSMITH_TRACING=true`.
@@ -147,6 +157,7 @@ Set in `langgraph.json`, as on [LangSmith Deployment](https://docs.langchain.com
 | `RESUME_INTERRUPTED_RUNS` | `true` | Resume runs cut off by a restart |
 | `BG_JOB_MAX_RETRIES` | `3` | Times a cut-off run is picked up again before it's marked `error` |
 | `BG_JOB_TIMEOUT_SECS` | `86400` | Longest a run may execute; then its status is `timeout` |
+| `CRON_SCHEDULER_SLEEP_TIME` | `5` | How often queue workers look for due crons, in seconds |
 | `DB_POOL_MAX_SIZE` | `20` | Postgres pool size |
 
 ## Layout

@@ -2,5 +2,6 @@
   "dependencies": ["."],
   "graphs": {"t": "./test_graph.py:graph"},
   "checkpointer": {"ttl": {"strategy": "delete", "default_ttl": 1440}},
-  "store": {"ttl": {"default_ttl": 1440, "refresh_on_read": true}}
+  "store": {"ttl": {"default_ttl": 1440, "refresh_on_read": true}},
+  "webhooks": {"url": {"disable_loopback": false}, "headers": {"x-hook-secret": "s3cret"}}
 }

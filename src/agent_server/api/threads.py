@@ -138,7 +138,7 @@ async def update_thread_state(thread_id: UUID, body: dict = Body(...)):
 
 @router.get("/threads/{thread_id}/history", operation_id="get_thread_history")
 @router.post("/threads/{thread_id}/history", operation_id="post_thread_history")
-async def thread_history(thread_id: UUID, request: Request, limit: int = Query(10)):
+async def thread_history(thread_id: UUID, request: Request, limit: int = Query(1), before: str | None = None):
     body = (await request.json() if await request.body() else {}) if request.method == "POST" else {}
     thread = await get_thread_or_404(thread_id)
     graph = await server.runs.graph_for_thread(thread)
@@ -146,7 +146,7 @@ async def thread_history(thread_id: UUID, request: Request, limit: int = Query(1
         return []
     configurable = {"thread_id": str(thread_id)}
     configurable.update({k: v for k, v in (body.get("checkpoint") or {}).items() if k != "thread_id"})
-    before = body.get("before")
+    before = body.get("before") or before  # POST: body; GET: query string
     if isinstance(before, str):
         before = {"configurable": {"checkpoint_id": before}}
     elif isinstance(before, dict) and "configurable" not in before:

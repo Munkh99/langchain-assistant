@@ -1190,6 +1190,7 @@ name = "langchain-assistant"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [
+    { name = "croniter" },
     { name = "deepagents" },
     { name = "fastapi" },
     { name = "httpx" },
@@ -1216,6 +1217,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "croniter", specifier = ">=2.0" },
     { name = "deepagents", specifier = ">=0.7.23" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "httpx", specifier = ">=0.27" },

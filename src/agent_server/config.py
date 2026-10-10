@@ -32,6 +32,7 @@ class Settings:
     # Same names and defaults as the official server.
     max_retries: int = 3  # BG_JOB_MAX_RETRIES
     run_timeout_seconds: float = 86400  # BG_JOB_TIMEOUT_SECS
+    cron_interval_seconds: float = 5  # CRON_SCHEDULER_SLEEP_TIME
     # langgraph.json `checkpointer.ttl`: threads expire this many minutes after they are
     # created (None: never), checked every ttl_sweep_minutes.
     thread_ttl_minutes: float | None = None
@@ -40,6 +41,8 @@ class Settings:
     store: dict = field(default_factory=dict)  # langgraph.json `store` (index, ttl)
     env_file: str | None = field(default=None)
     auth: dict | None = field(default=None)  # langgraph.json "auth" section
+    http: dict = field(default_factory=dict)  # langgraph.json "http" section (configurable_headers)
+    webhooks: dict = field(default_factory=dict)  # langgraph.json "webhooks" (url policy, headers)
 
 
 def _thread_ttl(config: dict) -> dict:
@@ -92,8 +95,11 @@ def load_settings() -> Settings:
         graceful_shutdown_seconds=int(os.getenv("GRACEFUL_SHUTDOWN_SECONDS", "30")),
         max_retries=int(os.getenv("BG_JOB_MAX_RETRIES", "3")),
         run_timeout_seconds=float(os.getenv("BG_JOB_TIMEOUT_SECS", "86400")),
+        cron_interval_seconds=float(os.getenv("CRON_SCHEDULER_SLEEP_TIME", "5")),
         env_file=env_file,
         auth=config.get("auth") if isinstance(config.get("auth"), dict) else None,
         store=config.get("store") or {},
+        http=config.get("http") or {},
+        webhooks=config.get("webhooks") or {},
         **_thread_ttl(config),
     )

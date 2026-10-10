@@ -216,6 +216,7 @@ async def url(db, redis, monkeypatch):
     monkeypatch.setenv("AGENT_SERVER_MODE", "all")
     monkeypatch.setenv("RUN_HEARTBEAT_SECONDS", "1")
     monkeypatch.setenv("GRACEFUL_SHUTDOWN_SECONDS", "5")
+    monkeypatch.setenv("CRON_SCHEDULER_SLEEP_TIME", "3600")  # tests tick the scheduler themselves
     from agent_server.api.app import app
 
     port = free_port()
@@ -404,6 +405,27 @@ async def test_auth_errors_carry_cors_headers(http):
 
 async def test_store_get_of_a_missing_item_is_null(alice):
     assert await alice.store.get_item(["nothing"], "here") is None
+
+
+async def test_crons_are_private_and_run_as_their_creator(alice, bob, http, db):
+    from agent_server.api.common import server
+
+    tid = (await alice.threads.create())["thread_id"]
+    cron = await alice.crons.create_for_thread(tid, G, schedule="* * * * *", input=user("WHO"))
+    assert (cron["metadata"]["owner"], cron["user_id"]) == ("alice", "alice")
+    assert await bob.crons.search() == [] and await bob.crons.count() == 0
+    for method in ("GET", "DELETE"):
+        assert (await http.request(method, f"/runs/crons/{cron['cron_id']}", headers=bearer("bob"))).status_code == 404
+    on_alices_thread = {"assistant_id": G, "schedule": "* * * * *"}
+    assert (await http.post(f"/threads/{tid}/runs/crons", json=on_alices_thread, headers=bearer("bob"))).status_code == 404
+
+    async with db.pool.connection() as conn:
+        await conn.execute("UPDATE crons SET next_run_date = now() - interval '1 second'")
+    assert await server.crons.tick() == 1
+    run = (await alice.runs.list(tid))[0]
+    await alice.runs.join(tid, run["run_id"])
+    state = await alice.threads.get_state(tid)
+    assert state["values"]["messages"][-1]["content"].startswith("you are alice")
 
 
 # -- the project's own auth.py (per-caller bearer tokens checked with the provider) ----

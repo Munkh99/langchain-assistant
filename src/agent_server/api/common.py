@@ -1,5 +1,6 @@
 """State and helpers shared by the HTTP routers."""
 
+import asyncio
 from collections.abc import AsyncIterator
 from typing import Any
 from uuid import UUID, uuid5
@@ -17,6 +18,8 @@ from ..storage.db import Database
 from ..storage.streams import RunEvents, ThreadEvents
 from .. import __version__
 from ..wire import serde
+from ..wire.webhooks import WebhookBlocked, validate_webhook_url
+from ..wire.objects import INTERNAL_RUN_KWARGS, run_out  # noqa: F401 - re-exported
 from .run_service import RunService
 
 # Same namespace as Agent Server, so default assistant ids match `langgraph dev`.
@@ -110,23 +113,44 @@ def paginated(rows: list[dict], offset: int, limit: int, out, select: list[str] 
     return JSON(items, headers=headers)
 
 
-# Run kwargs only this server reads: who started the run, and which stream protocol it uses.
-INTERNAL_RUN_KWARGS = ("auth_user", "protocol")
+# /wait and /join send a newline this often while the run executes, so proxies and load
+# balancers don't drop a long run's idle connection (JSON parsers skip leading whitespace).
+WAIT_HEARTBEAT_SECONDS = 5.0
 
 
-def run_out(row: dict) -> dict:
-    return {
-        "run_id": row["run_id"],
-        "thread_id": row["thread_id"],
-        "assistant_id": row["assistant_id"],
-        "created_at": row["created_at"],
-        "updated_at": row["updated_at"],
-        "status": row["status"],
-        "metadata": row["metadata"],
-        "kwargs": {k: v for k, v in row["kwargs"].items() if k not in INTERNAL_RUN_KWARGS},
-        "multitask_strategy": row["multitask_strategy"],
-        "langsmith_session_name": None,
-    }
+def wait_response(thread_id: UUID, run_id: UUID, cancel_on_disconnect: bool, result=None) -> StreamingResponse:
+    """The run's final output once it ends, streamed as langgraph-api does for /wait and /join.
+
+    ``result``: coroutine function returning the body bytes (default: the thread's values).
+    If the client goes away first and ``cancel_on_disconnect`` is set, the run is cancelled.
+    """
+
+    async def body() -> AsyncIterator[bytes]:
+        join = asyncio.ensure_future(server.runs.join(run_id))
+        try:
+            while not join.done():
+                done, _ = await asyncio.wait({join}, timeout=WAIT_HEARTBEAT_SECONDS)
+                if not done:
+                    yield b"\n"
+            join.result()
+            yield await result() if result is not None else serde.dumpb(await run_result(thread_id, run_id))
+        except asyncio.CancelledError:  # the client disconnected
+            join.cancel()
+            if cancel_on_disconnect:
+                # In a fresh task: this one is being cancelled, so its awaits would be too.
+                _background(server.runs.cancel(run_id))
+            raise
+
+    return StreamingResponse(body(), media_type="application/json", headers=run_location(thread_id, run_id))
+
+
+_tasks: set[asyncio.Task] = set()
+
+
+def _background(coro) -> None:
+    task = asyncio.get_running_loop().create_task(coro)
+    _tasks.add(task)
+    task.add_done_callback(_tasks.discard)
 
 
 def run_location(thread_id: UUID, run_id: UUID) -> dict[str, str]:
@@ -135,6 +159,15 @@ def run_location(thread_id: UUID, run_id: UUID) -> dict[str, str]:
         "Content-Location": f"/threads/{thread_id}/runs/{run_id}",
         "Location": f"/threads/{thread_id}/runs/{run_id}/join",
     }
+
+
+async def check_webhook(body: dict) -> None:
+    """422 for a webhook URL the policy (langgraph.json webhooks.url) blocks."""
+    if url := body.get("webhook"):
+        try:
+            await validate_webhook_url(str(url), server.settings.webhooks.get("url"))
+        except WebhookBlocked as exc:
+            raise HTTPException(422, f"Webhook URL not allowed: {exc}") from None
 
 
 async def authorize(resource: str, action: str, value: dict) -> dict | None:

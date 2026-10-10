@@ -85,6 +85,26 @@ CREATE TABLE IF NOT EXISTS assistant_versions (
     created_at timestamptz NOT NULL DEFAULT now(),
     PRIMARY KEY (assistant_id, version)
 );
+-- Scheduled runs. thread_id NULL: each run gets a new thread (on_run_completed: delete | keep).
+CREATE TABLE IF NOT EXISTS crons (
+    cron_id uuid PRIMARY KEY,
+    assistant_id uuid NOT NULL REFERENCES assistants (assistant_id) ON DELETE CASCADE,
+    thread_id uuid REFERENCES threads (thread_id) ON DELETE CASCADE,
+    user_id text,
+    auth_user jsonb,  -- the creator, whom the cron's runs run as
+    schedule text NOT NULL,
+    timezone text,
+    payload jsonb NOT NULL DEFAULT '{}',
+    metadata jsonb NOT NULL DEFAULT '{}',
+    next_run_date timestamptz,
+    end_time timestamptz,
+    on_run_completed text,
+    enabled boolean NOT NULL DEFAULT true,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    updated_at timestamptz NOT NULL DEFAULT now()
+);
+CREATE INDEX IF NOT EXISTS crons_due_idx ON crons (next_run_date) WHERE enabled;
+
 -- Assistants from before versions were kept start with their current one.
 INSERT INTO assistant_versions (assistant_id, version, graph_id, config, context, metadata, name, description, created_at)
 SELECT assistant_id, version, graph_id, config, context, metadata, name, description, updated_at FROM assistants
@@ -101,6 +121,7 @@ UPDATE runs SET status = 'running', worker_id = %(worker_id)s,
 WHERE run_id = (
     SELECT r.run_id FROM runs r
     WHERE r.status = 'pending'
+      AND r.created_at <= now()  -- after_seconds puts created_at in the future
       AND r.created_at = (SELECT min(p.created_at) FROM runs p
                           WHERE p.thread_id = r.thread_id AND p.status = 'pending')
       AND NOT EXISTS (SELECT 1 FROM runs x WHERE x.thread_id = r.thread_id AND x.status = 'running')
@@ -355,6 +376,83 @@ class Database:
             (*params, thread_id),
         )
 
+    # -- crons --------------------------------------------------------------
+
+    async def create_cron(self, cron: dict) -> dict:
+        columns = ("cron_id", "assistant_id", "thread_id", "user_id", "auth_user", "schedule", "timezone", "payload",
+                   "metadata", "next_run_date", "end_time", "on_run_completed", "enabled")
+        values = [_json(cron[c]) if c in ("payload", "metadata", "auth_user") and cron[c] is not None else cron[c]
+                  for c in columns]
+        return await self._one(
+            f"INSERT INTO crons ({', '.join(columns)}) VALUES ({', '.join(['%s'] * len(columns))}) RETURNING *",
+            tuple(values),
+        )
+
+    async def get_cron(self, cron_id: UUID) -> dict | None:
+        return await self._one("SELECT * FROM crons WHERE cron_id = %s", (cron_id,))
+
+    async def update_cron(self, cron_id: UUID, fields: dict) -> dict | None:
+        sets, params = ["updated_at = now()"], []
+        for key, value in fields.items():
+            sets.append(f"{key} = %s")
+            params.append(_json(value) if key in ("payload", "metadata") else value)
+        return await self._one(
+            f"UPDATE crons SET {', '.join(sets)} WHERE cron_id = %s RETURNING *", (*params, cron_id)
+        )
+
+    async def delete_cron(self, cron_id: UUID) -> bool:
+        return await self._one("DELETE FROM crons WHERE cron_id = %s RETURNING cron_id", (cron_id,)) is not None
+
+    def _cron_where(self, filters: dict, auth_filters: dict | None) -> tuple[list[str], list]:
+        where, params = _auth_where(auth_filters)
+        for key in ("assistant_id", "thread_id"):
+            if filters.get(key):
+                where.append(f"{key} = %s")
+                params.append(filters[key])
+        if filters.get("enabled") is not None:
+            where.append("enabled = %s")
+            params.append(filters["enabled"])
+        if filters.get("metadata"):
+            where.append("metadata @> %s")
+            params.append(_json(filters["metadata"]))
+        return where, params
+
+    async def search_crons(self, filters: dict, auth_filters: dict | None = None) -> list[dict]:
+        where, params = self._cron_where(filters, auth_filters)
+        order = _order(
+            filters.get("sort_by"),
+            filters.get("sort_order"),
+            {"cron_id", "assistant_id", "thread_id", "next_run_date", "end_time", "created_at", "updated_at"},
+            "created_at",
+        )
+        return await self._all(
+            f"SELECT * FROM crons WHERE {' AND '.join(where)} ORDER BY {order} LIMIT %s OFFSET %s",
+            (*params, int(filters.get("limit") or 10), int(filters.get("offset") or 0)),
+        )
+
+    async def count_crons(self, filters: dict, auth_filters: dict | None = None) -> int:
+        where, params = self._cron_where(filters, auth_filters)
+        row = await self._one(f"SELECT count(*) AS n FROM crons WHERE {' AND '.join(where)}", tuple(params))
+        return row["n"]
+
+    async def claim_due_crons(self, limit: int, next_run_date) -> list[dict]:
+        """Due crons, each moved to its next run date in the same transaction, so of several
+        schedulers exactly one fires it. ``next_run_date(schedule, timezone)`` computes the date."""
+        async with self.pool.connection() as conn, conn.transaction():
+            cur = await conn.execute(
+                """SELECT * FROM crons
+                   WHERE enabled AND next_run_date <= now() AND (end_time IS NULL OR end_time > now())
+                   ORDER BY next_run_date LIMIT %s FOR UPDATE SKIP LOCKED""",
+                (limit,),
+            )
+            rows = await cur.fetchall()
+            for row in rows:
+                await conn.execute(
+                    "UPDATE crons SET next_run_date = %s WHERE cron_id = %s",
+                    (next_run_date(row["schedule"], row["timezone"]), row["cron_id"]),
+                )
+        return rows
+
     async def queue_stats(self) -> dict:
         """Pending/running counts and pending wait times (seconds), for /metrics."""
         return await self._one(
@@ -480,13 +578,18 @@ class Database:
         multitask_strategy: str,
         *,
         graph_id: str,
+        after_seconds: float = 0,
     ) -> dict:
-        """Insert a pending run and mark its thread busy, atomically."""
+        """Insert a pending run and mark its thread busy, atomically.
+
+        With ``after_seconds``, the run is created that far in the future (as langgraph-api
+        does); workers don't claim it before then.
+        """
         async with self.pool.connection() as conn, conn.transaction():
             cur = await conn.execute(
-                """INSERT INTO runs (run_id, thread_id, assistant_id, metadata, kwargs, multitask_strategy)
-                   VALUES (%s, %s, %s, %s, %s, %s) RETURNING *""",
-                (run_id, thread_id, assistant_id, _json(metadata), _json(kwargs), multitask_strategy),
+                """INSERT INTO runs (run_id, thread_id, assistant_id, metadata, kwargs, multitask_strategy, created_at)
+                   VALUES (%s, %s, %s, %s, %s, %s, now() + %s * interval '1 second') RETURNING *""",
+                (run_id, thread_id, assistant_id, _json(metadata), _json(kwargs), multitask_strategy, after_seconds),
             )
             run = await cur.fetchone()
             await conn.execute(

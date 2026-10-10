@@ -10,6 +10,7 @@ import os
 import warnings
 from importlib.metadata import version as package_version
 from collections.abc import Callable
+from datetime import UTC, datetime
 from typing import Any
 from uuid import UUID
 
@@ -29,8 +30,10 @@ from ..graphs import GraphRegistry
 from ..storage.db import Database
 from ..storage.streams import RunEvents, ThreadEvents
 from ..wire import serde
+from ..wire.objects import run_out
 from ..wire.protocol import ExtraModes, normalize
 from ..wire.state import thread_interrupts
+from ..wire.webhooks import call_webhook
 
 logger = logging.getLogger("agent_server.executor")
 
@@ -150,6 +153,8 @@ class Executor:
         *,
         max_retries: int = 3,
         run_timeout_seconds: float = 86400,
+        webhooks: dict | None = None,
+        webhooks_enabled: bool = True,
     ):
         self.db = db
         self.graphs = graphs
@@ -157,6 +162,8 @@ class Executor:
         self.thread_events = thread_events
         self.max_retries = max_retries
         self.run_timeout_seconds = run_timeout_seconds
+        self.webhooks = webhooks or {}  # langgraph.json "webhooks"
+        self.webhooks_enabled = webhooks_enabled
 
     async def execute(
         self,
@@ -178,6 +185,7 @@ class Executor:
         protocol_v2 = kwargs.get("protocol") == "v2"
         status, error = "success", None
         graph = None
+        started_at = datetime.now(UTC)
         deadline = asyncio.timeout(self.run_timeout_seconds)
         try:
             if precancelled:
@@ -244,6 +252,8 @@ class Executor:
             return
         try:
             if kwargs.get("temporary"):
+                if kwargs.get("webhook") and graph is not None:  # its values, before the thread goes
+                    state, _ = await thread_fields(thread_id, graph, error)
                 await self.graphs.checkpointer.adelete_thread(str(thread_id))
                 await self.db.delete_thread(thread_id)
                 await self._safe(self.thread_events.delete(thread_id))
@@ -259,6 +269,24 @@ class Executor:
             logger.exception("Failed to finalize run %s", run_id)
         finally:
             await self._safe(self.run_events.close(run_id))
+        if kwargs.get("webhook") and status is not None and self.webhooks_enabled:
+            await call_webhook(kwargs["webhook"], self._webhook_payload(run, status, error, state, started_at), self.webhooks)
+
+    @staticmethod
+    def _webhook_payload(run: dict, status: str, error: dict | None, state, started_at: datetime) -> dict:
+        """As langgraph-api sends it: the run, its outcome and timing, and the final values."""
+        ended_at = datetime.now(UTC)
+        payload = {
+            **run_out({**run, "status": status, "updated_at": ended_at}),
+            "status": status,
+            "run_started_at": started_at.isoformat(),
+            "run_ended_at": ended_at.isoformat(),
+            "webhook_sent_at": datetime.now(UTC).isoformat(),
+            "values": state.values if state is not None else None,
+        }
+        if error:
+            payload["error"] = error
+        return serde.to_jsonable(payload)
 
     async def resync_thread(self, thread_id: UUID, error: dict | None = None) -> None:
         """Refresh a thread's status after a run ended outside ``execute``."""

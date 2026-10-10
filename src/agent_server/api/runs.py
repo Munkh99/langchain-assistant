@@ -10,11 +10,11 @@ from .common import (
     _uuid,
     authorize,
     authorize_run,
+    check_webhook,
     get_thread_or_404,
     resolve_run_assistant,
-    run_location,
     run_out,
-    run_result,
+    wait_response,
     server,
     stream_response,
 )
@@ -43,6 +43,7 @@ async def _create_run(thread_id: UUID | None, body: dict) -> dict:
     if not assistant_id and len(server.graphs.graph_ids) == 1:
         assistant_id = server.graphs.graph_ids[0]
     assistant = await resolve_run_assistant(str(assistant_id or ""))
+    await check_webhook(body)
     body, filters = await authorize_run(thread_id, assistant, body)
     temporary = False
     if thread_id is None:  # stateless run on a throwaway thread
@@ -69,8 +70,7 @@ async def create_stream_run(thread_id: UUID, body: dict = Body(...)):
 @router.post("/threads/{thread_id}/runs/wait")
 async def create_wait_run(thread_id: UUID, body: dict = Body(...)):
     run = await _create_run(thread_id, body)
-    await server.runs.join(run["run_id"])
-    return JSON(await run_result(thread_id, run["run_id"]), headers=run_location(thread_id, run["run_id"]))
+    return wait_response(thread_id, run["run_id"], body.get("on_disconnect") == "cancel")
 
 
 @router.post("/runs")
@@ -88,18 +88,22 @@ async def create_stateless_stream_run(body: dict = Body(...)):
 @router.post("/runs/wait")
 async def create_stateless_wait_run(body: dict = Body(...)):
     run = await _create_run(None, body)
-    headers = run_location(run["thread_id"], run["run_id"])
-    if not run["kwargs"].get("temporary"):
-        await server.runs.join(run["run_id"])
-        return JSON(await run_result(run["thread_id"], run["run_id"]), headers=headers)
-    await server.runs.join(run["run_id"])
-    # The thread is deleted by now, so answer from the last streamed values.
-    for _id, event, data in reversed(await server.run_events.entries(run["run_id"])):
-        if event == "values":
-            return Response(data, media_type="application/json", headers=headers)
-        if event == "error":
-            return Response(b'{"__error__":' + data + b"}", media_type="application/json", headers=headers)
-    return JSON({}, headers=headers)
+    result = None if not run["kwargs"].get("temporary") else _last_values(run["run_id"])
+    return wait_response(run["thread_id"], run["run_id"], body.get("on_disconnect") == "cancel", result)
+
+
+def _last_values(run_id: UUID):
+    """A stateless run's thread is deleted when it ends, so answer from its last streamed values."""
+
+    async def result() -> bytes:
+        for _id, event, data in reversed(await server.run_events.entries(run_id)):
+            if event == "values":
+                return data
+            if event == "error":
+                return b'{"__error__":' + data + b"}"
+        return b"{}"
+
+    return result
 
 
 @router.post("/runs/batch")
@@ -172,12 +176,11 @@ async def cancel_run(thread_id: UUID, run_id: UUID, wait: bool = False, action: 
 
 
 @router.get("/threads/{thread_id}/runs/{run_id}/join")
-async def join_run(thread_id: UUID, run_id: UUID):
+async def join_run(thread_id: UUID, run_id: UUID, cancel_on_disconnect: str = "false"):
     await get_thread_or_404(thread_id, "read", {"run_id": run_id})
     if await server.db.get_run(thread_id, run_id) is None:
         raise HTTPException(404, f"Run {run_id} not found")
-    await server.runs.join(run_id)
-    return JSON(await run_result(thread_id, run_id), headers=run_location(thread_id, run_id))
+    return wait_response(thread_id, run_id, cancel_on_disconnect.lower() in ("true", "yes", "1"))
 
 
 @router.get("/threads/{thread_id}/runs/{run_id}/stream")

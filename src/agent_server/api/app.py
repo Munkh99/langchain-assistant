@@ -30,7 +30,8 @@ from ..queue.worker import QueueWorker
 from ..storage.db import Database
 from ..storage.redis import create_redis
 from ..storage.streams import RunEvents, ThreadEvents
-from . import agent_protocol, assistants, metrics, runs, store, streaming, threads
+from . import agent_protocol, assistants, crons, mcp, metrics, runs, store, streaming, threads
+from ..wire.headers import request_headers
 from .common import JSON, VERSION, server, system_assistant_id
 from .run_service import RunConflict, RunService
 
@@ -70,6 +71,7 @@ async def lifespan(_app: FastAPI):
     server.settings, server.db, server.redis, server.graphs, server.store = settings, db, redis, graphs, store
     server.run_events, server.thread_events = run_events, thread_events
     server.runs = RunService(db, graphs, redis, run_events, thread_events)
+    server.runs.http_config = settings.http
     server.worker = None
     sweeper = None
     if settings.mode in ("all", "queue"):
@@ -83,6 +85,8 @@ async def lifespan(_app: FastAPI):
                 thread_events,
                 max_retries=settings.max_retries,
                 run_timeout_seconds=settings.run_timeout_seconds,
+                webhooks=settings.webhooks,
+                webhooks_enabled=not settings.http.get("disable_webhooks"),
             ),
             concurrency=settings.max_concurrent_runs,
             lease_seconds=settings.run_lease_seconds,
@@ -95,6 +99,8 @@ async def lifespan(_app: FastAPI):
             db, checkpointer, thread_events, interval_minutes=settings.ttl_sweep_minutes, limit=settings.ttl_sweep_limit
         )
         sweeper.start()
+        server.crons = crons.CronScheduler(interval=settings.cron_interval_seconds)
+        server.crons.start()
         if store.ttl_config:
             await store.start_ttl_sweeper()
     logger.info("Agent server ready (mode=%s) with graphs: %s", settings.mode, ", ".join(graphs.graph_ids))
@@ -102,6 +108,7 @@ async def lifespan(_app: FastAPI):
         yield
     finally:
         if sweeper is not None:
+            await server.crons.stop()
             await sweeper.stop()
             await store.stop_ttl_sweeper()
         if server.worker is not None:
@@ -123,6 +130,15 @@ async def queue_mode_only_health(request: Request, call_next):
 
 
 PUBLIC_PATHS = ("/ok", "/info", "/metrics", "/docs", "/openapi.json")
+
+
+@app.middleware("http")
+async def remember_headers(request: Request, call_next):
+    token = request_headers.set(request.headers)
+    try:
+        return await call_next(request)
+    finally:
+        request_headers.reset(token)
 
 
 @app.middleware("http")
@@ -219,7 +235,7 @@ async def info():
         "langgraph_py_version": package_version("langgraph"),
         "flags": {
             "assistants": True,
-            "crons": False,
+            "crons": True,
             "langsmith": bool(os.getenv("LANGSMITH_API_KEY")),
             "langsmith_tracing_replicas": False,
             "langsmith_tracing_session_on_runs": False,
@@ -230,5 +246,5 @@ async def info():
 # -- routers ------------------------------------------------------------------
 # Registered in this order on purpose: it is the order routes were matched in.
 
-for module in (assistants, threads, runs, streaming, agent_protocol, store, metrics):
+for module in (assistants, threads, runs, crons, streaming, agent_protocol, store, metrics, mcp):
     app.include_router(module.router)

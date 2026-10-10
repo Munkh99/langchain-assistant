@@ -7,6 +7,7 @@ and follows run output from the Redis event streams.
 
 import asyncio
 import logging
+from collections.abc import Mapping
 from uuid import UUID, uuid4
 
 from redis.asyncio import Redis
@@ -18,6 +19,7 @@ from ..queue.executor import sync_thread
 from ..storage.db import ACTIVE_RUN_STATUSES, Database
 from ..storage.redis import CANCEL_CHANNEL, WAKE_KEY, cancel_key
 from ..storage.streams import RunEvents, ThreadEvents
+from ..wire.headers import configurable_headers, request_headers
 from ..wire.state import snapshot_to_thread_state
 
 logger = logging.getLogger("agent_server.runs")
@@ -44,10 +46,19 @@ def run_metadata(assistant: dict, thread: dict | None, payload: dict, *, tempora
 
 
 def run_config(
-    assistant: dict, thread: dict | None, payload: dict, run_id: UUID, thread_id: UUID, metadata: dict, user
+    assistant: dict,
+    thread: dict | None,
+    payload: dict,
+    run_id: UUID,
+    thread_id: UUID,
+    metadata: dict,
+    user,
+    headers: Mapping[str, str] | None = None,
+    http_config: Mapping | None = None,
 ) -> dict:
     """The run's config as langgraph-api stores it in ``kwargs`` (the worker merges assistant defaults again)."""
     request = payload.get("config") or {}
+    headers, http_config = headers or {}, http_config or {}
     checkpoint = dict(payload.get("checkpoint") or {})
     if payload.get("checkpoint_id"):
         checkpoint["checkpoint_id"] = payload["checkpoint_id"]
@@ -57,6 +68,7 @@ def run_config(
 
     configurable = {
         **(request.get("configurable") or {}),
+        **configurable_headers(headers, http_config.get("configurable_headers")),
         **{k: v for k, v in checkpoint.items() if k != "thread_id"},
         "langgraph_auth_user": user,
         "langgraph_auth_user_id": user.identity if user else "",
@@ -88,6 +100,7 @@ class RunService:
         self.redis = redis
         self.run_events = run_events
         self.thread_events = thread_events
+        self.http_config: dict = {}  # langgraph.json "http"; set at startup
 
     async def create(self, thread_id: UUID, assistant: dict, payload: dict, *, temporary: bool = False) -> dict:
         strategy = payload.get("multitask_strategy") or "enqueue"
@@ -108,7 +121,9 @@ class RunService:
         kwargs = {
             "input": payload.get("input"),
             "command": payload.get("command"),
-            "config": run_config(assistant, thread, payload, run_id, thread_id, metadata, user),
+            "config": run_config(
+                assistant, thread, payload, run_id, thread_id, metadata, user, request_headers.get(), self.http_config
+            ),
             "context": {**(assistant.get("context") or {}), **(payload.get("context") or {})},
             "stream_mode": stream_mode,
             "interrupt_before": payload.get("interrupt_before"),
@@ -134,6 +149,7 @@ class RunService:
             kwargs,
             strategy,
             graph_id=assistant["graph_id"],
+            after_seconds=float(payload.get("after_seconds") or 0),
         )
         if inflight and strategy in ("interrupt", "rollback"):
             for other in inflight:
