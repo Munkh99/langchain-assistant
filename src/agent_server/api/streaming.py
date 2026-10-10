@@ -8,7 +8,7 @@ from fastapi.responses import StreamingResponse
 
 from ..wire.protocol import Filter, is_supported_channel
 from ..auth import matches
-from .common import JSON, authorize, authorize_run, resolve_assistant, server, sse
+from .common import JSON, authorize, authorize_run, resolve_run_assistant, server, sse
 from .run_service import RunConflict
 
 router = APIRouter()
@@ -114,7 +114,7 @@ async def _ensure_thread(thread_id: UUID, metadata: dict, filters: dict | None) 
 async def _protocol_run_start(thread_id: UUID, params: dict) -> dict:
     if not params.get("assistant_id"):
         raise _ProtocolError("invalid_argument", "run.start requires an assistant_id.")
-    assistant = await resolve_assistant(str(params["assistant_id"]))
+    assistant = await resolve_run_assistant(str(params["assistant_id"]))
     payload = {
         "input": params.get("input"),
         "config": params.get("config") or {},
@@ -136,7 +136,7 @@ async def _protocol_input_respond(thread_id: UUID, params: dict) -> dict:
     if thread is None:
         raise _ProtocolError("no_such_run", f"Thread {thread_id} not found")
     metadata = thread["metadata"] or {}
-    assistant = await resolve_assistant(str(metadata.get("assistant_id") or metadata.get("graph_id") or ""))
+    assistant = await resolve_run_assistant(str(metadata.get("assistant_id") or metadata.get("graph_id") or ""))
     command: dict[str, Any] = {"resume": {e["interrupt_id"]: e.get("response") for e in entries}}
     if params.get("update") is not None:
         command["update"] = params["update"]

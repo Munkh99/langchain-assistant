@@ -12,7 +12,8 @@ import uvicorn
 from langgraph_sdk import Auth, get_client
 from langgraph_sdk.errors import NotFoundError, PermissionDeniedError
 
-from agent_server.auth import Authorizer, AuthUser, matches
+from agent_server.auth import Authorizer, AuthUser, filter_sql, matches
+from agent_server.queue.executor import build_config
 from conftest import GRAPHS_DIR, PG_URI, REDIS_URI
 
 G = "t"
@@ -33,6 +34,51 @@ def test_user_coercion():
     assert (u.identity, u.permissions, u["team"], u.display_name) == ("bob", ["a"], "x", "bob")
     with pytest.raises(TypeError):
         AuthUser.coerce({"name": "no identity"})
+
+
+def test_custom_user_fields_read_as_attributes():
+    assert AuthUser.coerce({"identity": "bob", "org_id": "o-1"}).org_id == "o-1"
+    with pytest.raises(AttributeError):
+        AuthUser.coerce("bob").org_id
+
+    class ProviderUser:  # some identity SDKs return objects, not dicts
+        identity = "carol"
+
+        def __init__(self):
+            self.org_id = "o-2"
+
+    carol = AuthUser.coerce(ProviderUser())
+    assert (carol.identity, carol.org_id, carol["org_id"]) == ("carol", "o-2", "o-2")
+
+
+async def test_failed_assert_in_a_handler_means_forbidden():
+    auth = Auth()
+
+    @auth.authenticate
+    async def authenticate(authorization: str):
+        return "u"
+
+    @auth.on.store
+    async def own_namespace_only(ctx, value):  # the docs' store-auth pattern
+        assert value["namespace"][0] == ctx.user.identity, "Not your namespace"
+
+    authorizer = Authorizer(auth)
+    with pytest.raises(Auth.exceptions.HTTPException) as err:
+        await authorizer.authorize(AuthUser.coerce("u"), "store", "get", {"namespace": ("v",), "key": "k"})
+    # `in`: pytest rewrites asserts in this file and appends its explanation to the message
+    assert err.value.status_code == 403 and "Not your namespace" in err.value.detail
+
+
+def test_clients_cannot_set_the_auth_keys():
+    spoof = {"langgraph_auth_user": {"identity": "admin"}, "langgraph_auth_user_id": "admin",
+             "langgraph_auth_permissions": ["admin"]}
+    assistant = {"assistant_id": uuid4(), "graph_id": G, "config": {"configurable": dict(spoof)}, "context": {}}
+    payload = {"config": {"configurable": {**spoof, "model": "m"}}, "context": {**spoof, "tone": "dry"}}
+    config, context = build_config(assistant, uuid4(), uuid4(), payload)
+    configurable = config["configurable"]
+    assert (configurable["langgraph_auth_user"], configurable["langgraph_auth_user_id"],
+            configurable["langgraph_auth_permissions"]) == (None, "", [])
+    assert configurable["model"] == "m" and context == {"tone": "dry"}
 
 
 def test_authorizer_validates_auth_object():
@@ -108,10 +154,33 @@ async def test_false_means_forbidden_and_none_means_everything():
         ({"users": "a"}, {"users": {"$contains": "a"}}, False),
         ({"owner": "a", "org": "o"}, {"owner": "a", "org": "x"}, False),
         ({"owner": "a"}, None, True),
+        ({"owner": "a"}, {"$or": [{"owner": "a"}, {"shared": True}]}, True),
+        ({"shared": True}, {"$or": [{"owner": "a"}, {"shared": True}]}, True),
+        ({"owner": "b"}, {"$or": [{"owner": "a"}, {"shared": True}]}, False),
+        ({"owner": "a", "org": "o"}, {"$and": [{"owner": "a"}, {"org": "o"}]}, True),
+        ({"owner": "a"}, {"$and": [{"owner": "a"}, {"org": "o"}]}, False),
+        ({"org": "o", "owner": "b"}, {"org": "o", "$or": [{"owner": "a"}, {"owner": "b"}]}, True),
+        ({"org": "x", "owner": "b"}, {"org": "o", "$or": [{"owner": "a"}, {"owner": "b"}]}, False),
+        ({"users": ["b"]}, {"$or": [{"owner": "a"}, {"$and": [{"users": {"$contains": "b"}}, {"x": None}]}]}, False),
     ],
 )
 def test_matches(metadata, filters, expected):
     assert matches(metadata, filters) is expected
+
+
+@pytest.mark.parametrize(
+    "filters",
+    [
+        {"$or": [{"owner": "a"}]},  # fewer than two groups
+        {"$and": {"owner": "a"}},  # not a list
+        {"$or": [{"a": 1}, {"$or": [{"b": 1}, {"$or": [{"c": 1}, {"d": 1}]}]}]},  # nested 3 deep
+    ],
+)
+def test_invalid_boolean_filters_are_rejected(filters):
+    with pytest.raises(ValueError):
+        matches({}, filters)
+    with pytest.raises(ValueError):
+        filter_sql(filters)
 
 
 async def test_sql_filters_match_python_filters(db):
@@ -119,7 +188,10 @@ async def test_sql_filters_match_python_filters(db):
     for metadata in rows:
         await db.create_thread(uuid4(), metadata, "raise")
     for filters in ({"owner": "a"}, {"owner": {"$eq": "b"}}, {"users": {"$contains": "x"}},
-                    {"users": {"$contains": ["x", "y"]}}, {"owner": "a", "users": {"$contains": "y"}}):
+                    {"users": {"$contains": ["x", "y"]}}, {"owner": "a", "users": {"$contains": "y"}},
+                    {"$or": [{"owner": "b"}, {"users": {"$contains": "x"}}]},
+                    {"$and": [{"owner": "a"}, {"users": {"$contains": "y"}}]},
+                    {"owner": "a", "$or": [{"users": {"$contains": "x"}}, {"owner": "b"}]}):
         found = await db.search_threads({"limit": 100}, filters)
         assert sorted(json.dumps(r["metadata"], sort_keys=True) for r in found) == sorted(
             json.dumps(m, sort_keys=True) for m in rows if matches(m, filters)
@@ -299,6 +371,39 @@ async def test_assistants_follow_their_handlers(alice, url):
     with pytest.raises(PermissionDeniedError):  # the delete handler returns False without the permission
         await alice.assistants.delete(mine["assistant_id"])
     await client_for(url, "admin").assistants.delete(mine["assistant_id"])
+
+
+async def test_runs_check_the_assistants_read_handler(alice, url, http):
+    mine = (await alice.assistants.create(G, name="alice's"))["assistant_id"]
+    eve = client_for(url, "eve")  # her read handler only matches assistants she owns
+    out = await eve.runs.wait(None, G, input=user("WHO"))  # the graph's default assistant: no check
+    assert out["messages"][-1]["content"].startswith("you are eve")
+    assert await status_of(lambda: eve.runs.wait(None, mine, input=user("hi"))) == 404
+    tid = (await eve.threads.create())["thread_id"]
+    assert await status_of(lambda: eve.runs.create(tid, mine, input=user("hi"))) == 404
+    start = {"id": 1, "method": "run.start", "params": {"assistant_id": mine, "input": user("hi")}}
+    resp = (await http.post(f"/threads/{tid}/commands", json=start, headers=bearer("eve"))).json()
+    assert resp["type"] == "error"
+    assert (await alice.runs.wait(None, mine, input=user("hi")))["messages"][-1]["content"] == "PONG from the fake model"
+
+
+async def test_create_if_exists_does_not_hand_out_someone_elses_assistant(alice, http):
+    mine = await alice.assistants.create(G, name="mine")
+    again = {"graph_id": G, "assistant_id": mine["assistant_id"], "if_exists": "do_nothing"}
+    resp = await http.post("/assistants", json=again, headers=bearer("bob"))
+    assert resp.status_code == 409 and "mine" not in resp.text
+    resp = await http.post("/assistants", json=again, headers=bearer("alice"))
+    assert resp.status_code == 200 and resp.json()["name"] == "mine"
+
+
+async def test_auth_errors_carry_cors_headers(http):
+    resp = await http.post("/threads/search", json={}, headers={"Origin": "http://ui.example"})
+    assert resp.status_code == 401
+    assert resp.headers.get("access-control-allow-origin") in ("*", "http://ui.example")
+
+
+async def test_store_get_of_a_missing_item_is_null(alice):
+    assert await alice.store.get_item(["nothing"], "here") is None
 
 
 # -- the project's own auth.py (per-caller bearer tokens checked with the provider) ----

@@ -7,9 +7,22 @@ from fastapi import APIRouter, Body, HTTPException, Query, Request, Response
 from ..queue.executor import sync_thread
 from ..wire.state import snapshot_to_thread_state
 from ..auth import matches
-from .common import _uuid, authorize, get_thread_or_404, graph_for_thread, server, thread_out
+from .common import _uuid, authorize, get_thread_or_404, graph_for_thread, page, paginated, server, thread_out
 
 router = APIRouter()
+
+
+def _ttl_minutes(ttl) -> float | None:
+    """A thread's ``ttl``: minutes, or ``{"ttl": minutes, "strategy": "delete"}`` as the SDK sends it."""
+    if ttl is None:
+        return None
+    if isinstance(ttl, dict):
+        if ttl.get("strategy", "delete") != "delete":
+            raise HTTPException(422, f"ttl strategy {ttl['strategy']!r} is not supported (keep_latest isn't); use 'delete'")
+        ttl = ttl.get("ttl")
+    if isinstance(ttl, bool) or not isinstance(ttl, (int, float)) or ttl <= 0:
+        raise HTTPException(422, "ttl must be a positive number of minutes")
+    return float(ttl)
 
 
 # -- threads ------------------------------------------------------------------
@@ -20,7 +33,8 @@ async def create_thread(body: dict = Body(default_factory=dict)):
     thread_id = _uuid(body["thread_id"], "thread_id") if body.get("thread_id") else uuid4()
     value = {"thread_id": thread_id, "metadata": body.get("metadata") or {}, "if_exists": body.get("if_exists") or "raise"}
     filters = await authorize("threads", "create", value)
-    row = await server.db.create_thread(thread_id, value["metadata"], value["if_exists"])
+    ttl_minutes = _ttl_minutes(body.get("ttl"))
+    row = await server.db.create_thread(thread_id, value["metadata"], value["if_exists"], ttl_minutes)
     if row is None or not matches(row["metadata"], filters):  # never hand back someone else's thread
         raise HTTPException(409, f"Thread {thread_id} already exists")
     return thread_out(row)
@@ -29,7 +43,9 @@ async def create_thread(body: dict = Body(default_factory=dict)):
 @router.post("/threads/search")
 async def search_threads(body: dict = Body(default_factory=dict)):
     filters = await authorize("threads", "search", body)
-    return [thread_out(r) for r in await server.db.search_threads(body, filters)]
+    offset, limit = page(body)
+    rows = await server.db.search_threads({**body, "limit": limit + 1}, filters)
+    return paginated(rows, offset, limit, thread_out, body.get("select"))
 
 
 @router.post("/threads/count")
@@ -46,8 +62,10 @@ async def get_thread(thread_id: UUID):
 @router.patch("/threads/{thread_id}")
 async def patch_thread(thread_id: UUID, body: dict = Body(...)):
     value = {"metadata": body.get("metadata") or {}}
+    ttl_minutes = _ttl_minutes(body.get("ttl"))
     await get_thread_or_404(thread_id, "update", value)
-    row = await server.db.update_thread(thread_id, metadata_patch=value["metadata"])
+    fields = {"ttl_minutes": ttl_minutes} if ttl_minutes is not None else {}
+    row = await server.db.update_thread(thread_id, metadata_patch=value["metadata"], **fields)
     return thread_out(row)
 
 
@@ -60,6 +78,23 @@ async def delete_thread(thread_id: UUID):
     await server.db.delete_thread(thread_id)
     await server.thread_events.delete(thread_id)
     return Response(status_code=204)
+
+
+@router.post("/threads/{thread_id}/copy")
+async def copy_thread(thread_id: UUID):
+    """A new thread with the same metadata and full checkpoint history (409 if the source isn't found)."""
+    new_id = uuid4()
+    filters = await authorize("threads", "read", {"thread_id": thread_id})
+    await authorize("threads", "create", {"thread_id": new_id})  # the caller must be allowed to create threads
+    source = await server.db.get_thread(thread_id)
+    if source is None or not matches(source["metadata"], filters):
+        raise HTTPException(409, f"Thread {thread_id} not found")
+    row = await server.db.copy_thread(thread_id, new_id)
+    try:
+        await server.graphs.checkpointer.acopy_thread(str(thread_id), str(new_id))
+    except NotImplementedError:  # langgraph-checkpoint-postgres 3.1 doesn't implement it yet
+        await server.db.copy_checkpoints(thread_id, new_id)
+    return thread_out(row)
 
 
 @router.get("/threads/{thread_id}/state")
@@ -97,7 +132,8 @@ async def update_thread_state(thread_id: UUID, body: dict = Body(...)):
     configurable.update({k: v for k, v in checkpoint.items() if k != "thread_id"})
     new_config = await graph.aupdate_state({"configurable": configurable}, body.get("values"), as_node=body.get("as_node"))
     await sync_thread(server.db, thread_id, graph, None)
-    return {"checkpoint": new_config["configurable"]}
+    checkpoint = new_config["configurable"]
+    return {"checkpoint": checkpoint, "configurable": checkpoint, "checkpoint_id": checkpoint.get("checkpoint_id")}
 
 
 @router.get("/threads/{thread_id}/history", operation_id="get_thread_history")

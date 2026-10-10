@@ -6,6 +6,7 @@ from uuid import uuid4
 
 import pytest
 
+from agent_server.queue.executor import Executor
 from agent_server.wire.protocol import Filter
 
 
@@ -133,6 +134,52 @@ async def test_shutdown_cancel_leaves_run_for_another_worker_and_resumes(stack):
     state = (await stack.db.get_thread(run["thread_id"]))["state_values"]
     assert state["steps"] == list(range(1, 11))  # resumed, not restarted
     assert (await stack.db.get_run_by_id(run["run_id"]))["status"] == "success"
+
+
+@pytest.mark.parametrize(("attempt", "status"), [(4, "success"), (5, "error")])
+async def test_run_fails_once_its_retries_are_used_up(stack, attempt, status):
+    # BG_JOB_MAX_RETRIES defaults to 3: the first attempt plus 3 retries run, a 5th doesn't.
+    run = {**await claim(stack, "hi"), "attempt": attempt}
+    await stack.executor.execute(run, "w1", no_cancel)
+    row = await stack.db.get_run_by_id(run["run_id"])
+    assert row["status"] == status
+    values = (await stack.db.get_thread(run["thread_id"]))["state_values"] or {}
+    replies = [m for m in values.get("messages", []) if m["type"] == "ai"]
+    if status == "error":
+        assert row["error"]["error"] == "RetriesExceeded" and replies == []
+    else:
+        assert len(replies) == 1
+
+
+async def test_run_past_its_timeout_ends_as_timeout(stack):
+    executor = Executor(stack.db, stack.graphs, stack.run_events, stack.thread_events, run_timeout_seconds=0.5)
+    run = await claim(stack, "SLOW")  # 10 steps of 0.3 s
+    started = asyncio.get_running_loop().time()
+    await executor.execute(run, "w1", no_cancel)
+    assert asyncio.get_running_loop().time() - started < 2
+    row = await stack.db.get_run_by_id(run["run_id"])
+    assert row["status"] == "timeout" and row["error"]["error"] == "TimeoutError"
+    assert (await stack.db.get_thread(run["thread_id"]))["status"] == "error"
+    items = await thread_methods(stack, run["thread_id"], ("lifecycle",))
+    assert json.loads(items[-1].payload)["params"]["data"]["event"] == "failed"
+
+
+async def test_thread_is_current_once_the_run_is_finished(stack, monkeypatch):
+    # /wait and /join return as soon as the run stops running; the thread must be up to date by then.
+    run = await claim(stack, "hi")
+    seen = {}
+    finish = stack.db.finish_run
+
+    async def finish_and_look(*args, **kwargs):
+        owned = await finish(*args, **kwargs)
+        thread = await stack.db.get_thread(run["thread_id"])
+        seen.update(status=thread["status"], values=thread["state_values"])
+        return owned
+
+    monkeypatch.setattr(stack.db, "finish_run", finish_and_look)
+    await stack.executor.execute(run, "w1", no_cancel)
+    assert seen["status"] == "idle"
+    assert [m["type"] for m in (seen["values"] or {}).get("messages", [])] == ["human", "ai"]
 
 
 async def test_lost_lease_does_not_overwrite_new_owner(stack):

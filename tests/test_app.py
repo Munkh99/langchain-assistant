@@ -4,6 +4,7 @@ import asyncio
 import dataclasses
 import json
 import socket
+from uuid import uuid4
 
 import httpx
 import pytest
@@ -82,16 +83,20 @@ async def protocol_events(http, thread_id, channels, since=None, until=("complet
     return out
 
 
-async def test_ok_checks_postgres_and_redis(http):
-    assert (await http.get("/ok")).json() == {"ok": True}
+async def test_ok_checks_postgres_and_redis_only_when_asked(http):
+    # As in langgraph-api: /ok is liveness; ?check_db=1 probes the data services.
+    assert (await http.get("/ok")).json() == {"ok": True, "services": {"postgres": "skipped", "redis": "skipped"}}
+    assert (await http.get("/ok?check_db=1")).json() == {"ok": True, "services": {"postgres": "healthy", "redis": "healthy"}}
     from agent_server.api.common import server
     from agent_server.storage.redis import create_redis
 
     real = server.redis
     server.redis = create_redis("redis://127.0.0.1:1/0", 2)
     try:
-        resp = await http.get("/ok")
-        assert resp.status_code == 503 and resp.json()["ok"] is False
+        assert (await http.get("/ok")).status_code == 200  # a Redis blip doesn't fail liveness
+        resp = await http.get("/ok?check_db=1")
+        assert resp.status_code == 500
+        assert resp.json() == {"ok": False, "services": {"postgres": "healthy", "redis": "unhealthy"}}
     finally:
         await server.redis.aclose()
         server.redis = real
@@ -211,19 +216,252 @@ async def test_delete_thread_clears_event_log(client, http, redis):
     assert not await redis.exists(f"agent:thread:{thread_id}:events")
 
 
+# -- response format, matched to `langgraph dev` (langgraph-api 0.16.0) --------------
+# Expected values come from running both servers on the same requests.
+
+
+async def test_run_responses_point_at_the_run(http):
+    tid = (await http.post("/threads", json={})).json()["thread_id"]
+    body = {"assistant_id": G, "input": user("hi")}
+    created = await http.post(f"/threads/{tid}/runs", json=body)
+    rid = created.json()["run_id"]
+    assert created.headers["content-location"] == f"/threads/{tid}/runs/{rid}"
+    joined = await http.get(f"/threads/{tid}/runs/{rid}/join")
+    assert joined.headers["content-location"] == f"/threads/{tid}/runs/{rid}"
+    assert joined.headers["location"] == f"/threads/{tid}/runs/{rid}/join"
+    waited = await http.post(f"/threads/{tid}/runs/wait", json=body)
+    assert waited.headers["content-location"].startswith(f"/threads/{tid}/runs/")
+    assert waited.headers["location"] == waited.headers["content-location"] + "/join"
+    background = await http.post("/runs", json=body)
+    assert background.headers["content-location"] == f"/runs/{background.json()['run_id']}"
+    stateless = await http.post("/runs/wait", json=body)
+    assert stateless.headers["location"] == stateless.headers["content-location"] + "/join"
+
+
+async def test_search_sets_pagination_headers(http):
+    for _ in range(3):
+        await http.post("/threads", json={})
+    first = await http.post("/threads/search", json={"limit": 2})
+    assert (first.headers["x-pagination-total"], first.headers["x-pagination-next"]) == ("3", "2")
+    last = await http.post("/threads/search", json={"limit": 2, "offset": 2})
+    assert last.headers["x-pagination-total"] == "3" and "x-pagination-next" not in last.headers
+    assistants = await http.post("/assistants/search", json={})
+    assert assistants.headers["x-pagination-total"] == "1" and "x-pagination-next" not in assistants.headers
+
+
+async def test_search_select_returns_only_those_fields(http):
+    await http.post("/threads", json={"metadata": {"a": 1}})
+    rows = (await http.post("/threads/search", json={"select": ["thread_id", "updated_at", "metadata"]})).json()
+    assert set(rows[0]) == {"thread_id", "updated_at", "metadata"} and rows[0]["metadata"] == {"a": 1}
+    rows = (await http.post("/assistants/search", json={"select": ["assistant_id", "name"]})).json()
+    assert rows == [{"assistant_id": rows[0]["assistant_id"], "name": G}]
+
+
+async def test_threads_have_state_updated_at(client):
+    thread = await client.threads.create()
+    assert thread["state_updated_at"] == thread["created_at"]
+    await client.runs.wait(thread["thread_id"], G, input=user("hi"))
+    assert (await client.threads.get(thread["thread_id"]))["state_updated_at"] > thread["state_updated_at"]
+
+
+async def test_run_objects_match_langgraph_dev(client):
+    thread = await client.threads.create(metadata={"a": 1})
+    run = await client.runs.create(thread["thread_id"], G, input=user("hi"), metadata={"m": 2})
+    assistant_id = run["assistant_id"]
+    assert run["langsmith_session_name"] is None
+    assert run["metadata"] == {"created_by": "system", "a": 1, "m": 2, "graph_id": G, "assistant_id": assistant_id}
+    kwargs = run["kwargs"]
+    assert set(kwargs) == {
+        "input", "command", "config", "context", "stream_mode", "interrupt_before", "interrupt_after", "webhook",
+        "feedback_keys", "temporary", "subgraphs", "resumable", "checkpoint_during", "durability",
+    }
+    assert kwargs["config"]["metadata"] == run["metadata"]
+    configurable = kwargs["config"]["configurable"]
+    assert {k: configurable[k] for k in ("run_id", "thread_id", "graph_id", "assistant_id")} == {
+        "run_id": run["run_id"], "thread_id": thread["thread_id"], "graph_id": G, "assistant_id": assistant_id,
+    }
+    assert (configurable["langgraph_auth_user_id"], configurable["user_id"]) == ("", "")
+    await client.runs.join(thread["thread_id"], run["run_id"])
+
+
+async def test_checkpoints_carry_run_and_thread_metadata(client):
+    thread = await client.threads.create(metadata={"a": 1})
+    await client.runs.wait(thread["thread_id"], G, input=user("hi"))
+    metadata = (await client.threads.get_state(thread["thread_id"]))["metadata"]
+    # Not thread_id: langgraph dev's in-memory checkpointer adds it; AsyncPostgresSaver leaves it out.
+    expected = {"a", "created_by", "graph_id", "assistant_id", "run_id", "user_id", "run_attempt",
+                "langgraph_version", "langgraph_api_version", "langgraph_host", "langgraph_api_url",
+                "langgraph_request_id", "langgraph_auth_user_id"}
+    assert expected <= set(metadata), expected - set(metadata)
+    assert (metadata["a"], metadata["run_attempt"], metadata["langgraph_host"]) == (1, 1, "self-hosted")
+
+
+async def test_update_state_response(client):
+    thread = await client.threads.create()
+    await client.runs.wait(thread["thread_id"], G, input=user("hi"))
+    out = await client.threads.update_state(thread["thread_id"], {"messages": []})
+    assert out["configurable"] == out["checkpoint"] and out["checkpoint_id"] == out["checkpoint"]["checkpoint_id"]
+
+
+async def test_info_reports_host(http):
+    info = (await http.get("/info")).json()
+    assert info["host"] == {"kind": "self-hosted", "project_id": None, "host_revision_id": None,
+                            "revision_id": None, "tenant_id": None}
+    assert {"langsmith_tracing_replicas", "langsmith_tracing_session_on_runs"} <= set(info["flags"])
+
+
+# -- endpoints langgraph dev has ----------------------------------------------------
+
+
+async def test_copy_thread(client, http):
+    thread = await client.threads.create(metadata={"a": 1})
+    tid = thread["thread_id"]
+    await client.runs.wait(tid, G, input=user("hi"))
+    resp = await http.post(f"/threads/{tid}/copy")
+    assert resp.status_code == 200
+    copy = resp.json()
+    assert copy["thread_id"] != tid and (copy["status"], copy["metadata"]["a"]) == ("idle", 1)
+    assert (await client.threads.get_state(copy["thread_id"]))["values"] == (await client.threads.get_state(tid))["values"]
+    assert len(await client.threads.get_history(copy["thread_id"])) == len(await client.threads.get_history(tid))
+    await client.runs.wait(copy["thread_id"], G, input=user("again"))  # the copy goes its own way
+    assert len((await client.threads.get_state(tid))["values"]["messages"]) == 2
+    assert len((await client.threads.get_state(copy["thread_id"]))["values"]["messages"]) == 4
+    assert (await http.post(f"/threads/{uuid4()}/copy")).status_code == 409
+
+
+async def test_batch_of_stateless_runs(client):
+    runs = await client.runs.create_batch([{"assistant_id": G, "input": user("hi")} for _ in range(2)])
+    assert len(runs) == 2 and len({r["thread_id"] for r in runs}) == 2
+    assert all(r["status"] == "pending" for r in runs)
+
+
+async def test_cancel_many_runs(client, http):
+    tid = (await client.threads.create())["thread_id"]
+    running = await client.runs.create(tid, G, input=user("SLOW"))
+    queued = await client.runs.create(tid, G, input=user("hi"))
+    await asyncio.sleep(0.3)
+    await client.runs.cancel_many(thread_id=tid, run_ids=[running["run_id"], queued["run_id"]])
+    await client.runs.join(tid, running["run_id"])
+    assert [(await client.runs.get(tid, r["run_id"]))["status"] for r in (running, queued)] == ["interrupted"] * 2
+
+    other = (await client.threads.create())["thread_id"]
+    await client.runs.create(other, G, input=user("SLOW"))
+    waiting = await client.runs.create(other, G, input=user("hi"))
+    await asyncio.sleep(0.3)
+    await client.runs.cancel_many(status="pending")
+    assert (await client.runs.get(other, waiting["run_id"]))["status"] == "interrupted"
+    assert (await http.post("/runs/cancel", json={"status": "bogus"})).status_code == 422
+    assert (await http.post("/runs/cancel", json={"status": "all", "thread_id": tid})).status_code == 422
+    await client.runs.cancel_many(status="all")
+
+
+async def test_assistant_versions(client, http):
+    aid = (await client.assistants.create(G, name="v1", metadata={"k": 1}))["assistant_id"]
+    assert (await client.assistants.update(aid, name="v2"))["version"] == 2
+    versions = await client.assistants.get_versions(aid)
+    assert [(v["version"], v["name"], v["metadata"]) for v in versions] == [(2, "v2", {"k": 1}), (1, "v1", {"k": 1})]
+    assert "updated_at" not in versions[0]
+    back = await client.assistants.set_latest(aid, 1)
+    assert (back["version"], back["name"]) == (1, "v1")
+    assert (await client.assistants.get(aid))["name"] == "v1"
+    assert (await client.assistants.update(aid, name="v3"))["version"] == 3
+    assert (await http.post(f"/assistants/{aid}/latest", json={"version": 9})).status_code == 404
+    system = (await client.assistants.search(graph_id=G, metadata={"created_by": "system"}))[0]["assistant_id"]
+    assert [v["version"] for v in await client.assistants.get_versions(system)] == [1]
+
+
+async def test_schemas_subgraphs_and_graph_match_langgraph_dev(client):
+    aid = (await client.assistants.search(graph_id=G))[0]["assistant_id"]
+    schemas = await client.assistants.get_schemas(aid)
+    assert schemas["config_schema"] == {}
+    state = schemas["state_schema"]
+    assert set(state["properties"]) == {"messages", "steps"} and "required" not in state
+    assert all(p["default"] is None for p in state["properties"].values())
+    assert await client.assistants.get_subgraphs(aid) == {}
+    graph = await client.assistants.get_graph(aid)
+    assert graph["nodes"] and all("id" not in (n.get("data") or {}) for n in graph["nodes"] if isinstance(n.get("data"), dict))
+
+
+async def test_metrics_in_prometheus_format(http, client):
+    await http.post("/threads/search", json={})
+    thread = await client.threads.create()
+    await client.runs.create(thread["thread_id"], G, input=user("SLOW"))  # keeps the worker busy
+    await client.runs.create(thread["thread_id"], G, input=user("hi"))  # waits behind it
+    await asyncio.sleep(0.5)
+    resp = await http.get("/metrics")
+    assert resp.status_code == 200 and resp.headers["content-type"].startswith("text/plain")
+    lines = resp.text.splitlines()
+
+    def value(prefix):
+        return float(next(line for line in lines if line.startswith(prefix)).rsplit(" ", 1)[1])
+
+    assert value('lg_api_http_requests_total{deployment_type="",method="POST",path="/threads/search",') >= 1
+    assert any(line.startswith("lg_api_http_requests_latency_bucket{") for line in lines)
+    assert value("lg_api_workers_max{") == 10 and value("lg_api_workers_active{") == 1
+    assert value("lg_api_num_running_runs{") == 1 and value("lg_api_num_pending_runs{") == 1
+    assert value("lg_api_pending_runs_wait_time_max{") > 0
+    assert value("lg_api_pending_unblocked_runs_wait_time_max{") == 0  # it waits for its thread, not a slot
+
+
+async def ttl_minutes_left(db, table, where, *params):
+    async with db.pool.connection() as conn:
+        cur = await conn.execute(f"SELECT extract(epoch FROM expires_at - now()) / 60 AS left FROM {table} WHERE {where}", params)
+        row = await cur.fetchone()
+    return None if row is None or row["left"] is None else float(row["left"])
+
+
+async def test_threads_get_the_configured_default_ttl(client, db):
+    # tests/graphs/langgraph.json: checkpointer.ttl.default_ttl = 1440 minutes
+    created = (await client.threads.create())["thread_id"]
+    by_run = str(uuid4())
+    await client.runs.wait(by_run, G, input=user("hi"), if_not_exists="create")
+    for thread_id in (created, by_run):
+        assert 1439 < await ttl_minutes_left(db, "threads", "thread_id = %s", thread_id) <= 1440
+
+
+async def test_thread_ttl_from_the_request(client, http, db):
+    thread_id = (await client.threads.create(ttl=30))["thread_id"]  # the SDK sends {"ttl": 30, "strategy": "delete"}
+    assert 29 < await ttl_minutes_left(db, "threads", "thread_id = %s", thread_id) <= 30
+    await client.threads.update(thread_id, metadata={}, ttl=60)
+    assert 59 < await ttl_minutes_left(db, "threads", "thread_id = %s", thread_id) <= 60
+    resp = await http.post("/threads", json={"ttl": {"strategy": "keep_latest", "ttl": 30}})
+    assert resp.status_code == 422 and "keep_latest" in resp.text
+    assert (await http.post("/threads", json={"ttl": {"ttl": -5}})).status_code == 422
+
+
+async def test_store_items_expire(client, db):
+    from agent_server.api.common import server
+
+    await client.store.put_item(["ttl"], "short", {"v": 1}, ttl=0.01)  # 0.6 s
+    await client.store.put_item(["ttl"], "default", {"v": 2})  # store.ttl.default_ttl = 1440
+    await asyncio.sleep(1)
+    await server.store.sweep_ttl()
+    assert await client.store.get_item(["ttl"], "short") is None
+    assert (await client.store.get_item(["ttl"], "default"))["value"] == {"v": 2}
+
+    where = "prefix = 'ttl' AND key = 'default'"
+    async with db.pool.connection() as conn:  # pretend a day has nearly passed
+        await conn.execute(f"UPDATE store SET expires_at = now() + interval '5 minutes' WHERE {where}")
+    await client.store.get_item(["ttl"], "default", refresh_ttl=False)
+    assert await ttl_minutes_left(db, "store", where) <= 5
+    await client.store.search_items(["ttl"])  # refresh_on_read: a read restarts the clock
+    assert await ttl_minutes_left(db, "store", where) > 1439
+
+
 async def test_store_roundtrip(client):
     await client.store.put_item(["app", "u1"], "k", {"v": 1})
     assert (await client.store.get_item(["app", "u1"], "k"))["value"] == {"v": 1}
     assert (await client.store.search_items(["app"]))["items"]
 
 
-async def test_queue_mode_serves_only_ok(http):
+async def test_queue_mode_serves_only_ok_and_metrics(http):
     from agent_server.api.common import server
 
     real = server.settings
     server.settings = dataclasses.replace(real, mode="queue")
     try:
         assert (await http.get("/ok")).status_code == 200
+        assert (await http.get("/metrics")).status_code == 200
         assert (await http.post("/threads/search", json={})).status_code == 404
     finally:
         server.settings = real

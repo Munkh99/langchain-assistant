@@ -1,13 +1,13 @@
 """Custom auth for the server tests: the docs' single-owner pattern, keyed by bearer token.
 
 ``Authorization: Bearer <user>`` authenticates as ``<user>``; ``Bearer admin`` also gets
-the ``assistants:write`` permission.
+the ``assistants:write`` permission. ``eve`` may only read her own assistants.
 """
 
 from langgraph_sdk import Auth
 
 auth = Auth()
-USERS = {"alice", "bob", "admin"}
+USERS = {"alice", "bob", "admin", "eve"}
 
 
 @auth.authenticate
@@ -28,7 +28,7 @@ async def owner_only(ctx: Auth.types.AuthContext, value: dict):
 
 @auth.on.assistants.read
 async def read_assistants(ctx: Auth.types.AuthContext, value: dict):
-    return None
+    return {"owner": ctx.user.identity} if ctx.user.identity == "eve" else None
 
 
 @auth.on.assistants.search

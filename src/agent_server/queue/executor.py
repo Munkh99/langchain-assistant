@@ -6,7 +6,9 @@ Runs on queue workers. Output goes to the Redis event streams in
 
 import asyncio
 import logging
+import os
 import warnings
+from importlib.metadata import version as package_version
 from collections.abc import Callable
 from typing import Any
 from uuid import UUID
@@ -21,6 +23,7 @@ from langchain_core.messages import (
 from langgraph.types import Command, Send
 from redis.exceptions import RedisError
 
+from .. import __version__
 from ..auth import AuthUser
 from ..graphs import GraphRegistry
 from ..storage.db import Database
@@ -42,13 +45,34 @@ def _command(payload: dict | None) -> Command | None:
     return Command(resume=payload.get("resume"), update=payload.get("update"), goto=goto or ())
 
 
-def build_config(assistant: dict, thread_id: UUID, run_id: UUID, payload: dict) -> tuple[dict, dict | None]:
+# Set only by the server, from custom auth; dropped from what clients and assistants send.
+AUTH_KEYS = ("langgraph_auth_user", "langgraph_auth_user_id", "langgraph_auth_permissions")
+
+
+def _without_auth_keys(values: dict | None) -> dict:
+    return {k: v for k, v in (values or {}).items() if k not in AUTH_KEYS}
+
+
+# Written into every checkpoint's metadata, as langgraph-api does.
+LANGGRAPH_VERSION = package_version("langgraph")
+
+
+def _api_url() -> str:
+    return os.getenv("LANGGRAPH_API_URL") or f"http://127.0.0.1:{os.getenv('PORT', '8000')}"
+
+
+def build_config(
+    assistant: dict, thread_id: UUID, run_id: UUID, payload: dict, attempt: int = 1
+) -> tuple[dict, dict | None]:
     """Merge assistant defaults with the run request, the way Agent Server does."""
     base = assistant.get("config") or {}
     request = payload.get("config") or {}
     config: dict[str, Any] = {**base, **request}
-    configurable = {**(base.get("configurable") or {}), **(request.get("configurable") or {})}
-    context = {**(assistant.get("context") or {}), **(payload.get("context") or {})}
+    configurable = {
+        **_without_auth_keys(base.get("configurable")),
+        **_without_auth_keys(request.get("configurable")),
+    }
+    context = {**_without_auth_keys(assistant.get("context")), **_without_auth_keys(payload.get("context"))}
     configurable.update(context)
 
     checkpoint = payload.get("checkpoint") or {}
@@ -62,13 +86,13 @@ def build_config(assistant: dict, thread_id: UUID, run_id: UUID, payload: dict) 
         assistant_id=str(assistant["assistant_id"]),
         graph_id=assistant["graph_id"],
     )
-    if payload.get("auth_user"):  # set by the API from custom auth, as on the hosted server
-        user = AuthUser(payload["auth_user"])
-        configurable.update(
-            langgraph_auth_user=user,
-            langgraph_auth_user_id=user.identity,
-            langgraph_auth_permissions=user.permissions,
-        )
+    # Set by the API from custom auth, as on the hosted server; empty without auth.
+    user = AuthUser(payload["auth_user"]) if payload.get("auth_user") else None
+    configurable.update(
+        langgraph_auth_user=user,
+        langgraph_auth_user_id=user.identity if user else "",
+        langgraph_auth_permissions=user.permissions if user else [],
+    )
     config["configurable"] = configurable
     config["metadata"] = {
         **(base.get("metadata") or {}),
@@ -78,43 +102,61 @@ def build_config(assistant: dict, thread_id: UUID, run_id: UUID, payload: dict) 
         "thread_id": str(thread_id),
         "assistant_id": str(assistant["assistant_id"]),
         "graph_id": assistant["graph_id"],
+        "run_attempt": attempt,
+        "langgraph_version": LANGGRAPH_VERSION,
+        "langgraph_api_version": __version__,
+        "langgraph_host": "self-hosted",
+        "langgraph_api_url": _api_url(),
     }
     config["run_id"] = run_id  # LangSmith traces share the run id
     return config, (context or None)
 
 
+async def thread_fields(thread_id: UUID, graph, error: dict | None) -> tuple[Any, dict]:
+    """The graph's current state, and the thread row fields it implies (status, values, interrupts)."""
+    if graph is None:
+        return None, {"status": "error" if error else "idle", "error": error}
+    state = await graph.aget_state({"configurable": {"thread_id": str(thread_id)}})
+    interrupts = thread_interrupts(state)
+    status = "error" if error else "interrupted" if interrupts or state.next else "idle"
+    return state, {
+        "status": status,
+        "state_values": serde.to_jsonable(state.values),
+        "interrupts": serde.to_jsonable(interrupts),
+        "error": error,
+    }
+
+
 async def sync_thread(db: Database, thread_id: UUID, graph, error: dict | None):
     """Cache the latest state on the thread row and derive its status."""
-    if graph is None:
-        if not await db.active_runs(thread_id):
-            await db.update_thread(thread_id, status="error" if error else "idle", error=error)
-        return None
-    state = await graph.aget_state({"configurable": {"thread_id": str(thread_id)}})
+    state, fields = await thread_fields(thread_id, graph, error)
     if await db.active_runs(thread_id):
         return state  # another queued run will update the thread when it finishes
-    interrupts = thread_interrupts(state)
-    if error:
-        status = "error"
-    elif interrupts or state.next:
-        status = "interrupted"
-    else:
-        status = "idle"
-    await db.update_thread(
-        thread_id,
-        status=status,
-        state_values=serde.to_jsonable(state.values),
-        interrupts=serde.to_jsonable(interrupts),
-        error=error,
-    )
+    await db.update_thread(thread_id, **fields)
     return state
 
 
+class RetriesExceeded(Exception):
+    """The run was picked up again (after crashes or shutdowns) more often than allowed."""
+
+
 class Executor:
-    def __init__(self, db: Database, graphs: GraphRegistry, run_events: RunEvents, thread_events: ThreadEvents):
+    def __init__(
+        self,
+        db: Database,
+        graphs: GraphRegistry,
+        run_events: RunEvents,
+        thread_events: ThreadEvents,
+        *,
+        max_retries: int = 3,
+        run_timeout_seconds: float = 86400,
+    ):
         self.db = db
         self.graphs = graphs
         self.run_events = run_events
         self.thread_events = thread_events
+        self.max_retries = max_retries
+        self.run_timeout_seconds = run_timeout_seconds
 
     async def execute(
         self,
@@ -136,6 +178,7 @@ class Executor:
         protocol_v2 = kwargs.get("protocol") == "v2"
         status, error = "success", None
         graph = None
+        deadline = asyncio.timeout(self.run_timeout_seconds)
         try:
             if precancelled:
                 raise asyncio.CancelledError
@@ -144,16 +187,24 @@ class Executor:
                 raise LookupError(f"Assistant {run['assistant_id']} not found")
             await self._publish(run_id, "metadata", {"run_id": str(run_id), "attempt": run["attempt"]})
             await self._append(thread_id, run_id, "lifecycle", [], {"event": "started", "graph_name": assistant["graph_id"]})
+            if run["attempt"] > 1 + self.max_retries:
+                # A run that keeps killing its worker (out of memory, say) must not take down every worker.
+                raise RetriesExceeded(
+                    f"Run was retried {run['attempt'] - 1} times without finishing (BG_JOB_MAX_RETRIES={self.max_retries})"
+                )
 
-            config, context = build_config(assistant, thread_id, run_id, kwargs)
-            graph = await self.graphs.get(assistant["graph_id"], config)
-            graph_input = await self._resolve_input(graph, run)
-            if protocol_v2:
-                async for method, namespace, data, node in self._stream_protocol(graph, graph_input, config, context, kwargs):
-                    await self._append(thread_id, run_id, method, namespace, data, node)
-            else:
-                async for event, data in self._stream(graph, graph_input, config, context, kwargs):
-                    await self._publish(run_id, event, data)
+            async with deadline:
+                config, context = build_config(assistant, thread_id, run_id, kwargs, run["attempt"])
+                graph = await self.graphs.get(assistant["graph_id"], config)
+                graph_input = await self._resolve_input(graph, run)
+                if protocol_v2:
+                    async for method, namespace, data, node in self._stream_protocol(
+                        graph, graph_input, config, context, kwargs
+                    ):
+                        await self._append(thread_id, run_id, method, namespace, data, node)
+                else:
+                    async for event, data in self._stream(graph, graph_input, config, context, kwargs):
+                        await self._publish(run_id, event, data)
         except asyncio.CancelledError:
             action = take_cancel_action()
             if action is None:
@@ -163,14 +214,29 @@ class Executor:
                 await self._delete_run_checkpoints(thread_id, run_id)
                 status = None
         except Exception as exc:  # noqa: BLE001 - surfaced to the client
-            logger.exception("Run %s failed", run_id)
-            status, error = "error", {"error": type(exc).__name__, "message": str(exc)}
+            if isinstance(exc, TimeoutError) and deadline.expired():  # not a TimeoutError from graph code
+                logger.warning("Run %s timed out; raise BG_JOB_TIMEOUT_SECS to allow longer runs", run_id)
+                message = f"Run exceeded BG_JOB_TIMEOUT_SECS ({self.run_timeout_seconds:g}s)"
+                status, error = "timeout", {"error": "TimeoutError", "message": message}
+            else:
+                logger.exception("Run %s failed", run_id)
+                status, error = "error", {"error": type(exc).__name__, "message": str(exc)}
             await self._publish(run_id, "error", error)
 
+        state, fields = None, None
+        if status is not None and not kwargs.get("temporary"):
+            # Written with the run's outcome, in one transaction: once /join or /wait sees the
+            # run finished, the thread already shows its result (as langgraph-api does).
+            try:
+                if graph is None:
+                    graph = await self._graph_for_thread(thread_id)
+                state, fields = await thread_fields(thread_id, graph, error)
+            except Exception:
+                logger.exception("Run %s: reading its final state failed", run_id)
         if status is None:
             owned = await self._delete_owned(run_id, worker_id)
         else:
-            owned = await self.db.finish_run(run_id, worker_id, status, error)
+            owned = await self.db.finish_run(run_id, worker_id, status, error, thread=fields)
         if not owned:
             # Our lease expired and another worker took the run over; it owns
             # the outcome and the stream now.
@@ -182,9 +248,10 @@ class Executor:
                 await self.db.delete_thread(thread_id)
                 await self._safe(self.thread_events.delete(thread_id))
             else:
-                if graph is None:
-                    graph = await self._graph_for_thread(thread_id)
-                state = await sync_thread(self.db, thread_id, graph, error)
+                if fields is None:  # rolled back, or the final state couldn't be read above
+                    if graph is None:
+                        graph = await self._graph_for_thread(thread_id)
+                    state = await sync_thread(self.db, thread_id, graph, error)
                 if status is None:  # rolled back: forget its events too
                     await self._safe(self.thread_events.drop_run(thread_id, str(run_id)))
                 await self._publish_outcome(thread_id, str(run_id), status, error, state, emit_values=not protocol_v2)
@@ -243,7 +310,7 @@ class Executor:
                 await self._append(
                     thread_id, run_id, "input.requested", [], {"interrupt_id": interrupt["id"], "payload": interrupt["value"]}
                 )
-        if status == "error":
+        if status in ("error", "timeout"):
             lifecycle = {"event": "failed", "error": (error or {}).get("message", "Run failed")}
         elif status in ("interrupted", None):
             lifecycle = {"event": "failed", "error": "Run was cancelled"}

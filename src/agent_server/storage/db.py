@@ -65,6 +65,30 @@ ALTER TABLE runs ADD COLUMN IF NOT EXISTS lease_until timestamptz;
 ALTER TABLE runs ADD COLUMN IF NOT EXISTS attempt integer NOT NULL DEFAULT 0;
 -- At most one running run per thread, across every worker.
 CREATE UNIQUE INDEX IF NOT EXISTS runs_one_running_per_thread ON runs (thread_id) WHERE status = 'running';
+
+-- Thread TTL (langgraph.json checkpointer.ttl, or per thread): the sweeper deletes expired threads.
+ALTER TABLE threads ADD COLUMN IF NOT EXISTS expires_at timestamptz;
+-- When the thread's state last changed (a run finished, state was updated).
+ALTER TABLE threads ADD COLUMN IF NOT EXISTS state_updated_at timestamptz DEFAULT now();
+CREATE INDEX IF NOT EXISTS threads_expires_idx ON threads (expires_at) WHERE expires_at IS NOT NULL;
+
+-- Every version of an assistant; the assistants row holds the one in use.
+CREATE TABLE IF NOT EXISTS assistant_versions (
+    assistant_id uuid NOT NULL REFERENCES assistants (assistant_id) ON DELETE CASCADE,
+    version integer NOT NULL,
+    graph_id text NOT NULL,
+    config jsonb NOT NULL DEFAULT '{}',
+    context jsonb NOT NULL DEFAULT '{}',
+    metadata jsonb NOT NULL DEFAULT '{}',
+    name text,
+    description text,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    PRIMARY KEY (assistant_id, version)
+);
+-- Assistants from before versions were kept start with their current one.
+INSERT INTO assistant_versions (assistant_id, version, graph_id, config, context, metadata, name, description, created_at)
+SELECT assistant_id, version, graph_id, config, context, metadata, name, description, updated_at FROM assistants
+ON CONFLICT DO NOTHING;
 """
 
 # Serializes schema setup when several replicas start at once.
@@ -85,6 +109,12 @@ WHERE run_id = (
     LIMIT 1
 )
 RETURNING *
+"""
+
+# Renews a worker's leases; also run from the worker's lease thread on its own connection.
+RENEW_LEASES = """
+UPDATE runs SET lease_until = now() + make_interval(secs => %s)
+WHERE worker_id = %s AND status = 'running' AND run_id = ANY(%s)
 """
 
 # A NULL lease means the row predates leases (or was never renewed): treat it as expired.
@@ -112,6 +142,9 @@ def _order(sort_by: str | None, sort_order: str | None, allowed: set[str], defau
 
 class Database:
     def __init__(self, uri: str, max_size: int):
+        self.uri = uri
+        # Minutes until a new thread expires, unless its request sets a TTL (None: never).
+        self.default_thread_ttl_minutes: float | None = None
         self.pool = AsyncConnectionPool(
             uri,
             min_size=1,
@@ -153,12 +186,25 @@ class Database:
 
     # -- assistants ---------------------------------------------------------
 
-    async def upsert_system_assistant(self, assistant_id: UUID, graph_id: str) -> None:
-        await self._one(
-            """INSERT INTO assistants (assistant_id, graph_id, name, metadata)
-               VALUES (%s, %s, %s, %s) ON CONFLICT (assistant_id) DO NOTHING""",
-            (assistant_id, graph_id, graph_id, _json({"created_by": "system"})),
+    @staticmethod
+    async def _record_version(conn, assistant_id: UUID) -> None:
+        """Keep the assistant's current version in assistant_versions (no-op if it's there)."""
+        await conn.execute(
+            """INSERT INTO assistant_versions (assistant_id, version, graph_id, config, context, metadata, name, description)
+               SELECT assistant_id, version, graph_id, config, context, metadata, name, description
+               FROM assistants WHERE assistant_id = %s
+               ON CONFLICT DO NOTHING""",
+            (assistant_id,),
         )
+
+    async def upsert_system_assistant(self, assistant_id: UUID, graph_id: str) -> None:
+        async with self.pool.connection() as conn, conn.transaction():
+            await conn.execute(
+                """INSERT INTO assistants (assistant_id, graph_id, name, metadata)
+                   VALUES (%s, %s, %s, %s) ON CONFLICT (assistant_id) DO NOTHING""",
+                (assistant_id, graph_id, graph_id, _json({"created_by": "system"})),
+            )
+            await self._record_version(conn, assistant_id)
 
     async def create_assistant(self, assistant_id: UUID, data: dict, if_exists: str) -> dict | None:
         conflict = "DO NOTHING" if if_exists == "do_nothing" else ""
@@ -167,25 +213,34 @@ class Database:
                 VALUES (%s, %s, %s, %s, %s, %s, %s)
                 {"ON CONFLICT (assistant_id) " + conflict if conflict else ""}
                 RETURNING *"""
-        row = await self._one(
-            query,
-            (
-                assistant_id,
-                data["graph_id"],
-                data.get("name") or data["graph_id"],
-                data.get("description"),
-                _json(data.get("config") or {}),
-                _json(data.get("context") or {}),
-                _json(data.get("metadata") or {}),
-            ),
-        )
+        async with self.pool.connection() as conn, conn.transaction():
+            cur = await conn.execute(
+                query,
+                (
+                    assistant_id,
+                    data["graph_id"],
+                    data.get("name") or data["graph_id"],
+                    data.get("description"),
+                    _json(data.get("config") or {}),
+                    _json(data.get("context") or {}),
+                    _json(data.get("metadata") or {}),
+                ),
+            )
+            row = await cur.fetchone()
+            if row is not None:  # created now, not found by if_exists=do_nothing
+                await self._record_version(conn, assistant_id)
         return row or await self.get_assistant(assistant_id)
 
     async def get_assistant(self, assistant_id: UUID) -> dict | None:
         return await self._one("SELECT * FROM assistants WHERE assistant_id = %s", (assistant_id,))
 
     async def update_assistant(self, assistant_id: UUID, data: dict) -> dict | None:
-        sets, params = ["version = version + 1", "updated_at = now()"], []
+        """Save the change as a new version (one past the highest, even after set_latest)."""
+        sets, params = [
+            "version = coalesce((SELECT max(v.version) FROM assistant_versions v"
+            " WHERE v.assistant_id = assistants.assistant_id), version) + 1",
+            "updated_at = now()",
+        ], []
         for key in ("graph_id", "name", "description"):
             if data.get(key) is not None:
                 sets.append(f"{key} = %s")
@@ -197,9 +252,36 @@ class Database:
         if data.get("metadata") is not None:
             sets.append("metadata = metadata || %s")
             params.append(_json(data["metadata"]))
+        async with self.pool.connection() as conn, conn.transaction():
+            cur = await conn.execute(
+                f"UPDATE assistants SET {', '.join(sets)} WHERE assistant_id = %s RETURNING *",
+                (*params, assistant_id),
+            )
+            row = await cur.fetchone()
+            if row is not None:
+                await self._record_version(conn, assistant_id)
+        return row
+
+    async def assistant_versions(self, assistant_id: UUID, metadata: dict | None, limit: int, offset: int) -> list[dict]:
+        where, params = ["assistant_id = %s"], [assistant_id]
+        if metadata:
+            where.append("metadata @> %s")
+            params.append(_json(metadata))
+        return await self._all(
+            f"""SELECT assistant_id, version, graph_id, config, context, metadata, created_at, name, description
+                FROM assistant_versions WHERE {' AND '.join(where)} ORDER BY version DESC LIMIT %s OFFSET %s""",
+            (*params, limit, offset),
+        )
+
+    async def set_latest_assistant_version(self, assistant_id: UUID, version: int) -> dict | None:
+        """Switch the assistant to one of its versions; None if there is no such version."""
         return await self._one(
-            f"UPDATE assistants SET {', '.join(sets)} WHERE assistant_id = %s RETURNING *",
-            (*params, assistant_id),
+            """UPDATE assistants a SET config = v.config, metadata = v.metadata, version = v.version,
+                      name = v.name, description = v.description, updated_at = now()
+               FROM assistant_versions v
+               WHERE a.assistant_id = %s AND v.assistant_id = a.assistant_id AND v.version = %s
+               RETURNING a.*""",
+            (assistant_id, version),
         )
 
     async def delete_assistant(self, assistant_id: UUID) -> bool:
@@ -232,12 +314,16 @@ class Database:
 
     # -- threads ------------------------------------------------------------
 
-    async def create_thread(self, thread_id: UUID, metadata: dict, if_exists: str) -> dict | None:
+    async def create_thread(
+        self, thread_id: UUID, metadata: dict, if_exists: str, ttl_minutes: float | None = None
+    ) -> dict | None:
         """Returns None when the thread exists and if_exists is 'raise'."""
+        ttl_minutes = ttl_minutes if ttl_minutes is not None else self.default_thread_ttl_minutes
         row = await self._one(
-            """INSERT INTO threads (thread_id, metadata) VALUES (%s, %s)
+            """INSERT INTO threads (thread_id, metadata, expires_at)
+               VALUES (%s, %s, now() + %s * interval '1 minute')
                ON CONFLICT (thread_id) DO NOTHING RETURNING *""",
-            (thread_id, _json(metadata)),
+            (thread_id, _json(metadata), ttl_minutes),
         )
         if row is not None:
             return row
@@ -252,7 +338,13 @@ class Database:
             if key == "metadata_patch":
                 sets.append("metadata = metadata || %s")
                 params.append(_json(value))
-            elif key in ("metadata", "config", "state_values", "interrupts", "error"):
+            elif key == "ttl_minutes":  # the 'delete' window restarts when a TTL is set
+                sets.append("expires_at = now() + %s * interval '1 minute'")
+                params.append(value)
+            elif key == "state_values":
+                sets += ["state_values = %s", "state_updated_at = now()"]
+                params.append(None if value is None else _json(value))
+            elif key in ("metadata", "config", "interrupts", "error"):
                 sets.append(f"{key} = %s")
                 params.append(None if value is None else _json(value))
             else:
@@ -262,6 +354,77 @@ class Database:
             f"UPDATE threads SET {', '.join(sets)} WHERE thread_id = %s RETURNING *",
             (*params, thread_id),
         )
+
+    async def queue_stats(self) -> dict:
+        """Pending/running counts and pending wait times (seconds), for /metrics."""
+        return await self._one(
+            """WITH pending AS (
+                   SELECT greatest(extract(epoch FROM now() - r.created_at), 0)::float AS wait,
+                          NOT EXISTS (SELECT 1 FROM runs x WHERE x.thread_id = r.thread_id AND x.status = 'running')
+                          AND r.created_at = (SELECT min(p.created_at) FROM runs p
+                                              WHERE p.thread_id = r.thread_id AND p.status = 'pending') AS unblocked
+                   FROM runs r WHERE r.status = 'pending'
+               )
+               SELECT (SELECT count(*) FROM pending) AS pending,
+                      (SELECT count(*) FROM runs WHERE status = 'running') AS running,
+                      coalesce((SELECT max(wait) FROM pending), 0) AS wait_max,
+                      coalesce((SELECT percentile_cont(0.5) WITHIN GROUP (ORDER BY wait) FROM pending), 0) AS wait_med,
+                      coalesce((SELECT max(wait) FROM pending WHERE unblocked), 0) AS unblocked_wait_max"""
+        )
+
+    async def copy_thread(self, source_id: UUID, new_id: UUID) -> dict | None:
+        """A new idle thread with the source's metadata and cached state (checkpoints: copy_checkpoints)."""
+        return await self._one(
+            """INSERT INTO threads (thread_id, metadata, status, state_values, interrupts, expires_at)
+               SELECT %s, metadata, 'idle', state_values, interrupts, now() + %s * interval '1 minute'
+               FROM threads WHERE thread_id = %s RETURNING *""",
+            (new_id, self.default_thread_ttl_minutes, source_id),
+        )
+
+    async def copy_checkpoints(self, source_id: UUID, target_id: UUID) -> None:
+        """Copy every checkpoint, blob and pending write of a thread (the full history, so
+        DeltaChannel state still rebuilds). For checkpointers without ``acopy_thread``."""
+        async with self.pool.connection() as conn, conn.transaction():
+            for table in ("checkpoints", "checkpoint_blobs", "checkpoint_writes"):
+                cur = await conn.execute(
+                    "SELECT column_name FROM information_schema.columns"
+                    " WHERE table_schema = current_schema() AND table_name = %s ORDER BY ordinal_position",
+                    (table,),
+                )
+                columns = [row["column_name"] for row in await cur.fetchall()]
+                if not columns:
+                    continue
+                values = ", ".join("%s" if c == "thread_id" else c for c in columns)
+                await conn.execute(
+                    f"INSERT INTO {table} ({', '.join(columns)}) SELECT {values} FROM {table} WHERE thread_id = %s",
+                    (str(target_id), str(source_id)),
+                )
+
+    async def runs_with_status(self, statuses: list[str], auth_filters: dict | None = None) -> list[dict]:
+        """Runs in these statuses, on threads the caller may update."""
+        from ..auth import filter_sql
+
+        where, params = filter_sql(auth_filters, column="t.metadata")
+        return await self._all(
+            f"""SELECT r.* FROM runs r JOIN threads t ON t.thread_id = r.thread_id
+                WHERE r.status = ANY(%s) {''.join(' AND ' + w for w in where)}""",
+            (statuses, *params),
+        )
+
+    async def delete_expired_threads(self, limit: int) -> list[UUID]:
+        """Delete up to ``limit`` expired threads (with their runs) that have no run in flight."""
+        rows = await self._all(
+            """DELETE FROM threads WHERE thread_id IN (
+                   SELECT t.thread_id FROM threads t
+                   WHERE t.expires_at < now()
+                     AND NOT EXISTS (SELECT 1 FROM runs r WHERE r.thread_id = t.thread_id
+                                     AND r.status IN ('pending', 'running'))
+                   ORDER BY t.expires_at LIMIT %s
+                   FOR UPDATE SKIP LOCKED
+               ) RETURNING thread_id""",
+            (limit,),
+        )
+        return [row["thread_id"] for row in rows]
 
     async def delete_thread(self, thread_id: UUID) -> bool:
         row = await self._one(
@@ -286,7 +449,7 @@ class Database:
         order = _order(
             filters.get("sort_by"),
             filters.get("sort_order"),
-            {"thread_id", "status", "created_at", "updated_at"},
+            {"thread_id", "status", "created_at", "updated_at", "state_updated_at"},
             "created_at",
         )
         return await self._all(
@@ -386,11 +549,7 @@ class Database:
 
     async def heartbeat(self, worker_id: str, lease_seconds: float, run_ids: list[UUID]) -> None:
         """Extend the lease on the runs this worker is executing."""
-        await self._one(
-            """UPDATE runs SET lease_until = now() + make_interval(secs => %s)
-               WHERE worker_id = %s AND status = 'running' AND run_id = ANY(%s)""",
-            (lease_seconds, worker_id, list(run_ids)),
-        )
+        await self._one(RENEW_LEASES, (lease_seconds, worker_id, list(run_ids)))
 
     async def reap_expired(self) -> list[dict]:
         """Put runs whose worker stopped renewing its lease back in the queue."""
@@ -415,14 +574,41 @@ class Database:
             (list(run_ids), worker_id),
         )
 
-    async def finish_run(self, run_id: UUID, worker_id: str, status: str, error: Any) -> bool:
-        """Record a run's outcome, only if this worker still holds it."""
-        row = await self._one(
-            """UPDATE runs SET status = %s, error = %s, worker_id = NULL, lease_until = NULL, updated_at = now()
-               WHERE run_id = %s AND worker_id = %s AND status = 'running' RETURNING run_id""",
-            (status, None if error is None else _json(error), run_id, worker_id),
-        )
-        return row is not None
+    async def finish_run(
+        self, run_id: UUID, worker_id: str, status: str, error: Any, thread: dict | None = None
+    ) -> bool:
+        """Record a run's outcome, only if this worker still holds it.
+
+        With ``thread`` (status, state_values, interrupts, error), the thread row is updated in
+        the same transaction; it stays 'busy' while another run on it is pending or running.
+        """
+        async with self.pool.connection() as conn, conn.transaction():
+            cur = await conn.execute(
+                """UPDATE runs SET status = %s, error = %s, worker_id = NULL, lease_until = NULL, updated_at = now()
+                   WHERE run_id = %s AND worker_id = %s AND status = 'running' RETURNING thread_id""",
+                (status, None if error is None else _json(error), run_id, worker_id),
+            )
+            row = await cur.fetchone()
+            if row is None:
+                return False
+            if thread is not None:
+                sets, params = ["updated_at = now()"], []
+                if "state_values" in thread:
+                    sets += ["state_values = %s", "state_updated_at = now()"]
+                    params.append(None if thread["state_values"] is None else _json(thread["state_values"]))
+                for key in ("interrupts", "error"):
+                    if key in thread:
+                        sets.append(f"{key} = %s")
+                        params.append(None if thread[key] is None else _json(thread[key]))
+                sets.append(
+                    "status = CASE WHEN EXISTS (SELECT 1 FROM runs WHERE thread_id = %s"
+                    " AND status IN ('pending', 'running')) THEN 'busy' ELSE %s END"
+                )
+                params += [row["thread_id"], thread["status"]]
+                await conn.execute(
+                    f"UPDATE threads SET {', '.join(sets)} WHERE thread_id = %s", (*params, row["thread_id"])
+                )
+        return True
 
     async def cancel_pending(self, run_id: UUID) -> dict | None:
         return await self._one(

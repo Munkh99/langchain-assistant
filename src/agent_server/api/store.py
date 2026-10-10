@@ -42,12 +42,10 @@ async def put_item(body: dict = Body(...)):
 
 
 @router.get("/store/items")
-async def get_item(key: str, namespace: str = ""):
+async def get_item(key: str, namespace: str = "", refresh_ttl: bool | None = None):
     value = await _authorize("get", {"namespace": _namespace(namespace), "key": key})
-    item = await server.store.aget(value["namespace"], value["key"])
-    if item is None:
-        raise HTTPException(404, "Item not found")
-    return item.dict()
+    item = await server.store.aget(value["namespace"], value["key"], refresh_ttl=refresh_ttl)
+    return item.dict() if item else None  # a missing item is `null`, as on the official server
 
 
 @router.delete("/store/items", status_code=204)
@@ -70,7 +68,12 @@ async def search_items(body: dict = Body(default_factory=dict)):
         },
     )
     items = await server.store.asearch(
-        value["namespace"], query=value["query"], filter=value["filter"], limit=value["limit"], offset=value["offset"]
+        value["namespace"],
+        query=value["query"],
+        filter=value["filter"],
+        limit=value["limit"],
+        offset=value["offset"],
+        refresh_ttl=body.get("refresh_ttl"),
     )
     return {"items": [i.dict() for i in items]}
 

@@ -29,8 +29,33 @@ class Settings:
     run_lease_seconds: int = 30
     run_heartbeat_seconds: int = 10
     graceful_shutdown_seconds: int = 30
+    # Same names and defaults as the official server.
+    max_retries: int = 3  # BG_JOB_MAX_RETRIES
+    run_timeout_seconds: float = 86400  # BG_JOB_TIMEOUT_SECS
+    # langgraph.json `checkpointer.ttl`: threads expire this many minutes after they are
+    # created (None: never), checked every ttl_sweep_minutes.
+    thread_ttl_minutes: float | None = None
+    ttl_sweep_minutes: float = 5
+    ttl_sweep_limit: int = 10000
+    store: dict = field(default_factory=dict)  # langgraph.json `store` (index, ttl)
     env_file: str | None = field(default=None)
     auth: dict | None = field(default=None)  # langgraph.json "auth" section
+
+
+def _thread_ttl(config: dict) -> dict:
+    ttl = (config.get("checkpointer") or {}).get("ttl") or {}
+    if ttl.get("strategy", "delete") != "delete":
+        # The Postgres checkpointer has no safe prune: deepagents keeps messages in a
+        # DeltaChannel, and dropping older checkpoints would silently empty them.
+        raise RuntimeError(
+            f"checkpointer.ttl.strategy {ttl['strategy']!r} is not supported (keep_latest needs a "
+            "checkpointer that implements aprune); use 'delete'"
+        )
+    return {
+        "thread_ttl_minutes": ttl.get("default_ttl"),
+        "ttl_sweep_minutes": ttl.get("sweep_interval_minutes", 5),
+        "ttl_sweep_limit": ttl.get("sweep_limit", 10000),
+    }
 
 
 def load_settings() -> Settings:
@@ -65,6 +90,10 @@ def load_settings() -> Settings:
         run_lease_seconds=int(os.getenv("RUN_LEASE_SECONDS", "30")),
         run_heartbeat_seconds=int(os.getenv("RUN_HEARTBEAT_SECONDS", "10")),
         graceful_shutdown_seconds=int(os.getenv("GRACEFUL_SHUTDOWN_SECONDS", "30")),
+        max_retries=int(os.getenv("BG_JOB_MAX_RETRIES", "3")),
+        run_timeout_seconds=float(os.getenv("BG_JOB_TIMEOUT_SECS", "86400")),
         env_file=env_file,
         auth=config.get("auth") if isinstance(config.get("auth"), dict) else None,
+        store=config.get("store") or {},
+        **_thread_ttl(config),
     )

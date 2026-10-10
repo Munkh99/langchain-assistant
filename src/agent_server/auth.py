@@ -33,8 +33,17 @@ class AuthUser(dict):
     """The authenticated caller: everything ``@auth.authenticate`` returned.
 
     Reads like the official server's user object, both as attributes
-    (``user.identity``) and as a mapping (``user["identity"]``, custom fields).
+    (``user.identity``, ``user.org_id``) and as a mapping (``user["identity"]``).
     """
+
+    def __getattr__(self, name: str) -> Any:
+        # Only reached for names that aren't real attributes: custom fields.
+        if name.startswith("__"):
+            raise AttributeError(name)
+        try:
+            return self[name]
+        except KeyError:
+            raise AttributeError(name) from None
 
     @property
     def identity(self) -> str:
@@ -59,11 +68,12 @@ class AuthUser(dict):
         elif isinstance(result, Mapping):
             data = dict(result)
         elif hasattr(result, "identity"):
-            data = {
-                name: getattr(result, name)
+            data = {k: v for k, v in getattr(result, "__dict__", {}).items() if not k.startswith("_")}
+            data.update(
+                (name, getattr(result, name))
                 for name in ("identity", "display_name", "is_authenticated", "permissions")
                 if hasattr(result, name)
-            }
+            )
         else:
             raise TypeError(f"@auth.authenticate must return a user dict, user object or identity string, got {result!r}")
         if not isinstance(data.get("identity"), str) or not data["identity"]:
@@ -153,7 +163,10 @@ class Authorizer:
         if "metadata" in value and value["metadata"] is None:  # handlers expect a dict to add to
             value["metadata"] = {}
         ctx = AuthContext(permissions=user.permissions, user=user, resource=resource, action=action)
-        result = await handler(ctx=ctx, value=value)
+        try:
+            result = await handler(ctx=ctx, value=value)
+        except AssertionError as exc:  # the docs' handlers use `assert` to deny
+            raise AuthHTTPException(status_code=403, detail=str(exc) or "Forbidden") from None
         if result is None or result is True:
             return None
         if result is False:
@@ -184,11 +197,26 @@ def _path_params(request: Request) -> dict[str, str]:
 
 # -- metadata filters -----------------------------------------------------------
 # A filter maps metadata keys to a value (exact match), {"$eq": value} or
-# {"$contains": item_or_items}; several keys are ANDed.
+# {"$contains": item_or_items}; several keys are ANDed. "$or" / "$and" take a list
+# of at least two such filters and nest at most MAX_FILTER_DEPTH levels deep.
+
+MAX_FILTER_DEPTH = 2
+BOOLEAN_OPS = {"$or": any, "$and": all}
+
+
+def _groups(filters: Mapping[str, Any], op: str, depth: int) -> list[Mapping[str, Any]]:
+    groups = filters[op]
+    if not isinstance(groups, list) or len(groups) < 2 or not all(isinstance(g, Mapping) for g in groups):
+        raise ValueError(f"{op} in an auth filter takes a list of at least 2 filters, got {groups!r}")
+    if depth >= MAX_FILTER_DEPTH:
+        raise ValueError(f"Auth filters nest $or / $and at most {MAX_FILTER_DEPTH} levels deep")
+    return groups
 
 
 def _conditions(filters: Mapping[str, Any]):
     for key, spec in filters.items():
+        if key in BOOLEAN_OPS:
+            continue
         if isinstance(spec, Mapping) and len(spec) == 1 and next(iter(spec)).startswith("$"):
             op, operand = next(iter(spec.items()))
             if op not in ("$eq", "$contains"):
@@ -198,10 +226,15 @@ def _conditions(filters: Mapping[str, Any]):
             yield key, "$eq", spec
 
 
-def matches(metadata: Mapping[str, Any] | None, filters: Mapping[str, Any] | None) -> bool:
+def matches(metadata: Mapping[str, Any] | None, filters: Mapping[str, Any] | None, _depth: int = 0) -> bool:
     if not filters:
         return True
     metadata = metadata or {}
+    for op, combine in BOOLEAN_OPS.items():
+        if op in filters:
+            # Every group is evaluated, so an invalid one fails even when an earlier one decides.
+            if not combine([matches(metadata, group, _depth + 1) for group in _groups(filters, op, _depth)]):
+                return False
     for key, op, operand in _conditions(filters):
         if key not in metadata:
             return False
@@ -218,12 +251,22 @@ def matches(metadata: Mapping[str, Any] | None, filters: Mapping[str, Any] | Non
     return True
 
 
-def filter_sql(filters: Mapping[str, Any] | None, column: str = "metadata") -> tuple[list[str], list[Any]]:
+def filter_sql(
+    filters: Mapping[str, Any] | None, column: str = "metadata", _depth: int = 0
+) -> tuple[list[str], list[Any]]:
     """SQL conditions (and their params) equivalent to :func:`matches` on a jsonb column."""
     from .storage.db import _json  # local: storage imports nothing from here
 
     where: list[str] = []
     params: list[Any] = []
+    for op, joiner in (("$or", " OR "), ("$and", " AND ")):
+        if op in (filters or {}):
+            parts = []
+            for group in _groups(filters, op, _depth):
+                group_where, group_params = filter_sql(group, column, _depth + 1)
+                parts.append("(" + (" AND ".join(group_where) or "TRUE") + ")")
+                params += group_params
+            where.append("(" + joiner.join(parts) + ")")
     for key, op, operand in _conditions(filters or {}):
         if op == "$eq":
             where.append(f"{column} -> %s = %s::jsonb")

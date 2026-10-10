@@ -6,9 +6,10 @@ Mirrors the official Agent Server queue:
 - Redis ``agent:wake`` wakes idle workers when a run is created (sentinel only;
   a 5 s poll covers lost signals). Cancels arrive on the ``agent:cancel``
   channel, with the ``agent:cancel:{run_id}`` key re-checked on every heartbeat.
-- Leases are renewed every heartbeat. Any worker's reaper re-queues runs whose
-  lease expired (their worker died); the next claim resumes them from their
-  last checkpoint.
+- Leases are renewed every heartbeat, from a thread with its own connection
+  (``LeaseKeeper``), so graph code that blocks the event loop doesn't lose them.
+  Any worker's reaper re-queues runs whose lease expired (their worker died);
+  the next claim resumes them from their last checkpoint.
 - ``stop()`` drains: no new claims, in-flight runs get a grace period, the rest
   are handed back to the queue for another worker to resume immediately.
 """
@@ -17,18 +18,84 @@ import asyncio
 import logging
 import os
 import socket
+import threading
+import time
 from uuid import UUID, uuid4
 
+import psycopg
 from redis.asyncio import Redis
 from redis.exceptions import RedisError
 
-from ..storage.db import Database
+from ..storage.db import RENEW_LEASES, Database
 from ..storage.redis import CANCEL_CHANNEL, WAKE_KEY, cancel_key
 from .executor import Executor
 
 logger = logging.getLogger("agent_server.queue")
 
 RESTART_ERROR = {"error": "ServerRestart", "message": "The worker running this run stopped"}
+
+
+class LeaseKeeper:
+    """Renews a worker's leases from its own thread and Postgres connection.
+
+    Graphs share the worker's event loop, so sync code in an async node (a blocking
+    HTTP client, heavy CPU) stalls every coroutine, the heartbeat included. Renewing
+    from a thread keeps such a run's lease, instead of letting another worker resume
+    it while it is still executing here (running its tools twice). A run held longer
+    than ``max_hold_seconds`` is no longer renewed, so a loop that never unblocks
+    can't keep it forever; its own timeout ends a run long before that otherwise.
+    """
+
+    def __init__(self, uri: str, worker_id: str, lease_seconds: float, interval: float, max_hold_seconds: float):
+        self.uri = uri
+        self.worker_id = worker_id
+        self.lease_seconds = lease_seconds
+        self.interval = interval
+        self.max_hold_seconds = max_hold_seconds
+        self._held: dict[UUID, float] = {}  # run id -> when it was claimed
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def add(self, run_id: UUID) -> None:
+        with self._lock:
+            self._held[run_id] = time.monotonic()
+
+    def discard(self, run_id: UUID) -> None:
+        with self._lock:
+            self._held.pop(run_id, None)
+
+    def start(self) -> None:
+        self._thread = threading.Thread(target=self._renew_forever, name="lease-keeper", daemon=True)
+        self._thread.start()
+
+    async def stop(self) -> None:
+        self._stop.set()
+        if self._thread is not None:
+            await asyncio.to_thread(self._thread.join)
+
+    def _due(self) -> list[UUID]:
+        now = time.monotonic()
+        with self._lock:
+            return [run_id for run_id, since in self._held.items() if now - since < self.max_hold_seconds]
+
+    def _renew_forever(self) -> None:
+        conn: psycopg.Connection | None = None
+        while not self._stop.wait(self.interval):
+            run_ids = self._due()
+            if not run_ids:
+                continue
+            try:
+                if conn is None or conn.closed:
+                    conn = psycopg.connect(self.uri, autocommit=True, prepare_threshold=None, connect_timeout=10)
+                conn.execute(RENEW_LEASES, (self.lease_seconds, self.worker_id, run_ids))
+            except Exception as exc:  # noqa: BLE001 - retried next interval, with a fresh connection
+                logger.warning("Lease renewal failed: %s", exc)
+                if conn is not None:
+                    conn.close()
+                conn = None
+        if conn is not None:
+            conn.close()
 
 
 class QueueWorker:
@@ -52,6 +119,7 @@ class QueueWorker:
         self.heartbeat_seconds = heartbeat_seconds
         self.resume_interrupted = resume_interrupted
         self.poll_seconds = poll_seconds
+        self._concurrency = concurrency
         self._slots = asyncio.Semaphore(concurrency)
         self._held: set[UUID] = set()  # claimed by us and not yet finished
         self._tasks: dict[UUID, asyncio.Task] = {}
@@ -60,9 +128,25 @@ class QueueWorker:
         self._claim_task: asyncio.Task | None = None
         self._loops: list[asyncio.Task] = []
         self._draining = False
+        self._leases = LeaseKeeper(
+            db.uri,
+            self.worker_id,
+            lease_seconds,
+            heartbeat_seconds,
+            max_hold_seconds=executor.run_timeout_seconds + lease_seconds,
+        )
+
+    @property
+    def max_jobs(self) -> int:
+        return self._concurrency
+
+    @property
+    def active_jobs(self) -> int:
+        return len(self._tasks)
 
     async def start(self) -> None:
         logger.info("Queue worker %s started", self.worker_id)
+        self._leases.start()
         self._loops = [
             asyncio.create_task(self._cancel_listener(), name="queue-cancel-listener"),
             asyncio.create_task(self._heartbeat_loop(), name="queue-heartbeat"),
@@ -93,6 +177,7 @@ class QueueWorker:
         for loop in self._loops:
             loop.cancel()
         await asyncio.gather(*self._loops, return_exceptions=True)
+        await self._leases.stop()
 
     # -- claiming -------------------------------------------------------------
 
@@ -141,6 +226,7 @@ class QueueWorker:
     async def _launch(self, run: dict) -> None:
         run_id = run["run_id"]
         self._held.add(run_id)  # from here on the cancel listener records cancels for this run
+        self._leases.add(run_id)
         try:
             action = await self.redis.get(cancel_key(run_id))
         except RedisError:
@@ -163,6 +249,7 @@ class QueueWorker:
         finally:
             self._tasks.pop(run_id, None)
             self._held.discard(run_id)
+            self._leases.discard(run_id)
             self._cancel_actions.pop(run_id, None)
             self._cancelling.discard(run_id)
             self._slots.release()
@@ -211,15 +298,12 @@ class QueueWorker:
     # -- leases ---------------------------------------------------------------
 
     async def _heartbeat_loop(self) -> None:
+        # Leases are renewed by self._leases; this loop only re-checks cancel keys.
         while True:
             await asyncio.sleep(self.heartbeat_seconds)
             held = list(self._held)
             if not held:
                 continue
-            try:
-                await self.db.heartbeat(self.worker_id, self.lease_seconds, held)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning("Lease renewal failed: %s", exc)
             try:
                 # Fallback for cancels published while the listener was reconnecting.
                 actions = await self.redis.mget([cancel_key(run_id) for run_id in held])

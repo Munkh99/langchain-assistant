@@ -17,7 +17,8 @@ docker compose up -d --scale api=3 --scale queue=2   # scale out
 ```
 
 - API: http://localhost:8000, served by nginx in front of the `api` replicas (change with `AGENT_SERVER_PORT`)
-- Health check: `GET /ok` (checks Postgres and Redis)
+- Health: `GET /ok` (liveness) and `GET /ok?check_db=1` (also probes Postgres and Redis; the container healthcheck uses this one)
+- Metrics: `GET /metrics` (Prometheus, langgraph-api's metric names). `lg_api_num_pending_runs` is the one to autoscale queue workers on; scrape the `queue` replicas for their `lg_api_workers_*` slots.
 - Data (threads, runs, checkpoints, long-term memory store) lives in the `pgdata` Docker volume and survives restarts, redeploys and `docker compose down`. It is only deleted by `down -v`. Redis holds nothing that needs a backup.
 
 Set a real `POSTGRES_PASSWORD` for anything that isn't local. Auth is off by default; turn it on for anything shared (see [Authentication](#authentication)).
@@ -32,7 +33,7 @@ There are two configs with the same graphs:
 - `langgraph.auth.json`: adds the `auth` section. Turn it on with `LANGGRAPH_CONFIG=/app/langgraph.auth.json` and `AUTH_USERINFO_URL` in `.env`, then `docker compose up -d --build`.
 
 - `@auth.authenticate` runs on every request except `/ok`, `/info`, `/docs` and `/openapi.json`. It can take `request`, `path`, `method`, `path_params`, `query_params`, `headers` and `authorization`.
-- The most specific `@auth.on` handler then authorizes each action (`@auth.on.threads.create`, then `@auth.on.threads`, then `@auth.on`). It can add metadata to what's being created, return a metadata filter (`{"owner": id}`, `$eq`, `$contains`) that limits what the caller sees, or return `False` / raise to deny. Runs follow their thread's handlers (`threads.create_run` for new runs). Store handlers rewrite `value["namespace"]`.
+- The most specific `@auth.on` handler then authorizes each action (`@auth.on.threads.create`, then `@auth.on.threads`, then `@auth.on`). It can add metadata to what's being created, return a metadata filter (`{"owner": id}`, `$eq`, `$contains`, `$or`, `$and`) that limits what the caller sees, or return `False` / raise / fail an `assert` to deny. Runs follow their thread's handlers (`threads.create_run` for new runs). Store handlers rewrite `value["namespace"]`.
 - Resources hidden by a filter return 404, as if they didn't exist.
 - The graph gets the caller in `config["configurable"]`: `langgraph_auth_user`, `langgraph_auth_user_id` and `langgraph_auth_permissions`.
 
@@ -71,9 +72,9 @@ The same applies to `useStream` from `@langchain/langgraph-sdk/react` and to [Ag
 
 | Area | Endpoints |
 |---|---|
-| Assistants | create, get, search, count, patch, delete, graph, schemas. One default assistant is created per graph. |
-| Threads | create, get, search, count, patch, delete, state (GET/POST), state at checkpoint, history |
-| Runs | background (`/runs`), `/runs/stream`, `/runs/wait`, list, get, delete, cancel (interrupt/rollback), join, join stream. Works on a thread or stateless. |
+| Assistants | create, get, search, count, patch, delete, graph, schemas, subgraphs, versions, set latest version. One default assistant is created per graph. |
+| Threads | create, get, search (`select`, pagination headers), count, patch, delete, copy, state (GET/POST), state at checkpoint, history, TTL |
+| Runs | background (`/runs`), `/runs/stream`, `/runs/wait`, `/runs/batch`, list, get, delete, cancel one or many (interrupt/rollback), join, join stream. Works on a thread or stateless. |
 | Streaming (legacy runs API) | `values`, `updates`, `messages-tuple`, `messages` (legacy), `custom`, `debug`, `tasks`, `checkpoints`, `events`, subgraphs. Clients can reconnect with `Last-Event-ID`. |
 | Event streaming protocol (what `useStream` in `@langchain/react` ≥ 1.0 uses) | `POST /threads/{id}/stream/events` (SSE with channel/namespace filters, `since` resume) and `POST /threads/{id}/commands` (`run.start`, `input.respond`). Channels: `values`, `messages` (content blocks), `tools`, `lifecycle`, `input`, `checkpoints`, `updates`, `custom`. |
 | Human-in-the-loop | `interrupt()` + `Command(resume=...)`, `interrupt_before`/`interrupt_after` |
@@ -102,10 +103,27 @@ It follows the [official Agent Server](https://docs.langchain.com/langsmith/agen
 - **A worker dies:** workers renew a lease on their runs every `RUN_HEARTBEAT_SECONDS`. If a worker crashes, its lease expires after `RUN_LEASE_SECONDS`, and another worker resumes the run from its last checkpoint.
 - **A worker stops normally** (`docker compose stop`, a redeploy, scaling down): it finishes what it can within `GRACEFUL_SHUTDOWN_SECONDS` and hands the rest back to the queue immediately.
 - To mark cut-off runs as `error` instead of resuming them, set `RESUME_INTERRUPTED_RUNS=false`.
+- **A run keeps failing:** after `BG_JOB_MAX_RETRIES` retries (crashes or shutdowns), it is marked `error` instead of being picked up again, so one bad run can't take down every worker.
+- **A run hangs:** after `BG_JOB_TIMEOUT_SECS` it ends with status `timeout`.
+- **Graph code blocks the event loop** (sync calls in an async node): leases are renewed from a separate thread with its own Postgres connection, so another worker doesn't take the run over and execute it twice. Still prefer async code: a blocked loop delays every run on that worker.
+
+### Data retention (TTL)
+
+Set in `langgraph.json`, as on [LangSmith Deployment](https://docs.langchain.com/langsmith/configure-ttl):
+
+```json
+"checkpointer": {"ttl": {"strategy": "delete", "default_ttl": 43200, "sweep_interval_minutes": 60}},
+"store": {"ttl": {"default_ttl": 10080, "refresh_on_read": true, "sweep_interval_minutes": 120}}
+```
+
+- **Threads:** a thread expires `default_ttl` minutes after it is created. Queue workers delete expired threads that have no run in flight, with their runs, checkpoints and event log. A request can set its own TTL (`client.threads.create(ttl=...)` / `threads.update(..., ttl=...)`).
+- **`keep_latest` is not supported.** The Postgres checkpointer has no safe prune, and deepagents keeps messages in a `DeltaChannel`, so dropping older checkpoints would silently empty them. The server refuses to start with it.
+- **Store items** use the store's built-in TTL: `ttl` on put, `refresh_ttl` on get/search.
+- Without these sections nothing expires, and data grows forever.
 
 ### Not supported (yet)
 
-- Crons, webhooks, `threads/copy` and TTLs.
+- Crons, webhooks, and the `/mcp` and `/a2a` endpoints.
 - The WebSocket transport for event streaming (the default SSE transport works), and the `agent.getTree` / `state.*` / `input.inject` commands.
 - Autoscaling. Scale manually with `--scale`; on Kubernetes, scale `queue` on pending runs yourself.
 - LangSmith Studio's deployment view. Studio still works against `langgraph dev`, and LangSmith tracing works from the server when you set `LANGSMITH_API_KEY` and `LANGSMITH_TRACING=true`.
@@ -127,6 +145,8 @@ It follows the [official Agent Server](https://docs.langchain.com/langsmith/agen
 | `CORS_ALLOW_ORIGINS` | `*` | Comma-separated origins, for browser clients |
 | `STREAM_RETENTION_SECONDS` | `300` | How long finished runs stay replayable over `/stream` |
 | `RESUME_INTERRUPTED_RUNS` | `true` | Resume runs cut off by a restart |
+| `BG_JOB_MAX_RETRIES` | `3` | Times a cut-off run is picked up again before it's marked `error` |
+| `BG_JOB_TIMEOUT_SECS` | `86400` | Longest a run may execute; then its status is `timeout` |
 | `DB_POOL_MAX_SIZE` | `20` | Postgres pool size |
 
 ## Layout

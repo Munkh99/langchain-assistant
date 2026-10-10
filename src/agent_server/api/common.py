@@ -15,12 +15,13 @@ from ..graphs import GraphRegistry
 from ..queue.worker import QueueWorker
 from ..storage.db import Database
 from ..storage.streams import RunEvents, ThreadEvents
+from .. import __version__
 from ..wire import serde
 from .run_service import RunService
 
 # Same namespace as Agent Server, so default assistant ids match `langgraph dev`.
 ASSISTANT_NAMESPACE = UUID("6ba7b821-9dad-11d1-80b4-00c04fd430c8")
-VERSION = "0.1.0"
+VERSION = __version__
 
 
 def system_assistant_id(graph_id: str) -> UUID:
@@ -81,6 +82,7 @@ def thread_out(row: dict) -> dict:
         "thread_id": row["thread_id"],
         "created_at": row["created_at"],
         "updated_at": row["updated_at"],
+        "state_updated_at": row.get("state_updated_at") or row["updated_at"],
         "metadata": row["metadata"],
         "config": row["config"],
         "status": row["status"],
@@ -88,6 +90,28 @@ def thread_out(row: dict) -> dict:
         "interrupts": row["interrupts"],
         "error": row["error"],
     }
+
+
+def page(body: dict) -> tuple[int, int]:
+    """(offset, limit) of a search request; search with ``limit + 1`` to learn if there is more."""
+    return int(body.get("offset") or 0), int(body.get("limit") or 10)
+
+
+def paginated(rows: list[dict], offset: int, limit: int, out, select: list[str] | None = None) -> "JSON":
+    """A search response, with langgraph-api's ``X-Pagination-*`` headers and ``select``."""
+    more = len(rows) > limit
+    items = [out(row) for row in rows[:limit]]
+    if select:
+        items = [{k: v for k, v in item.items() if k in select} for item in items]
+    if more:  # as in langgraph-api: "total" is the next offset + 1 when there are more
+        headers = {"X-Pagination-Total": str(offset + limit + 1), "X-Pagination-Next": str(offset + limit)}
+    else:
+        headers = {"X-Pagination-Total": str(offset + len(items))}
+    return JSON(items, headers=headers)
+
+
+# Run kwargs only this server reads: who started the run, and which stream protocol it uses.
+INTERNAL_RUN_KWARGS = ("auth_user", "protocol")
 
 
 def run_out(row: dict) -> dict:
@@ -99,8 +123,17 @@ def run_out(row: dict) -> dict:
         "updated_at": row["updated_at"],
         "status": row["status"],
         "metadata": row["metadata"],
-        "kwargs": {k: v for k, v in row["kwargs"].items() if k != "auth_user"},
+        "kwargs": {k: v for k, v in row["kwargs"].items() if k not in INTERNAL_RUN_KWARGS},
         "multitask_strategy": row["multitask_strategy"],
+        "langsmith_session_name": None,
+    }
+
+
+def run_location(thread_id: UUID, run_id: UUID) -> dict[str, str]:
+    """Headers on /wait and /join responses, as in langgraph-api."""
+    return {
+        "Content-Location": f"/threads/{thread_id}/runs/{run_id}",
+        "Location": f"/threads/{thread_id}/runs/{run_id}/join",
     }
 
 
@@ -132,6 +165,15 @@ async def resolve_assistant(assistant_id: str, action: str | None = None, value:
     if row is None or not matches(row["metadata"], filters):
         raise HTTPException(404, f"Assistant {assistant_id} not found")
     return row
+
+
+async def resolve_run_assistant(assistant_id: str) -> dict:
+    """The assistant a run uses. As on the official server, a graph's default assistant is
+    open to every caller; any other needs the caller to pass ``assistants.read``."""
+    row = await resolve_assistant(assistant_id)
+    if (row["metadata"] or {}).get("created_by") == "system":
+        return row
+    return await resolve_assistant(assistant_id, "read")
 
 
 async def authorize_run(thread_id: UUID | None, assistant: dict, body: dict) -> tuple[dict, dict | None]:
@@ -219,7 +261,7 @@ def stream_response(run: dict, body: dict, after: str | None = None) -> Streamin
 async def run_result(thread_id: UUID, run_id: UUID) -> dict:
     """Final output of a run, as returned by /wait and /join."""
     run = await server.db.get_run(thread_id, run_id)
-    if run and run["status"] == "error":
+    if run and run["status"] in ("error", "timeout"):
         return {"__error__": run.get("error")}
     thread = await server.db.get_thread(thread_id)
     if thread is None:

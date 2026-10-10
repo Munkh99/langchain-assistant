@@ -16,6 +16,7 @@ dependencies = [
     "psycopg[binary,pool]>=3.2",
     "redis>=5.2",
     "httpx>=0.27",  # auth.py calls the identity provider
+    "prometheus-client>=0.20",  # /metrics
     "langchain-groq>=1.1.3",
 ]
 

@@ -1,1 +1,6 @@
-{"dependencies": ["."], "graphs": {"t": "./test_graph.py:graph"}}
+{
+  "dependencies": ["."],
+  "graphs": {"t": "./test_graph.py:graph"},
+  "checkpointer": {"ttl": {"strategy": "delete", "default_ttl": 1440}},
+  "store": {"ttl": {"default_ttl": 1440, "refresh_on_read": true}}
+}

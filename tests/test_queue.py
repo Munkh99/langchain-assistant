@@ -1,9 +1,13 @@
 """Queue workers: claiming, per-thread ordering across workers, crash recovery, cancel, drain."""
 
 import asyncio
+import threading
 from uuid import uuid4
 
+import psycopg
+
 from agent_server.queue.worker import QueueWorker
+from conftest import PG_URI
 from agent_server.storage.redis import CANCEL_CHANNEL, WAKE_KEY, cancel_key
 
 
@@ -110,6 +114,32 @@ async def test_live_worker_keeps_its_lease(stack):
         assert row["attempt"] == 1  # never reaped while heartbeating
     finally:
         await w.stop(0)
+
+
+async def test_lease_holds_while_the_graph_blocks_the_event_loop(stack):
+    run = await stack.new_run("BLOCK")  # 2.5 s of sync code: no coroutine on the loop runs
+    w = worker(stack, lease_seconds=1, heartbeat_seconds=0.2)
+    lapsed, done = [], threading.Event()
+
+    def watch():  # its own thread and connection: the test's loop is blocked too
+        with psycopg.connect(PG_URI, autocommit=True) as conn:
+            while not done.wait(0.1):
+                status, expired = conn.execute(
+                    "SELECT status, lease_until < now() FROM runs WHERE run_id = %s", (run["run_id"],)
+                ).fetchone()
+                if status == "running" and expired:
+                    lapsed.append(True)
+
+    watcher = threading.Thread(target=watch)
+    watcher.start()
+    await w.start()
+    try:
+        row = await wait_status(stack, run["run_id"], "success", timeout=30)
+    finally:
+        done.set()
+        watcher.join()
+        await w.stop(0)
+    assert lapsed == [] and row["attempt"] == 1
 
 
 async def test_cancel_over_pubsub(stack):

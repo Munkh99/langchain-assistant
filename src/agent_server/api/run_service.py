@@ -29,6 +29,51 @@ class RunConflict(Exception):
     pass
 
 
+def run_metadata(assistant: dict, thread: dict | None, payload: dict, *, temporary: bool = False) -> dict:
+    """As in langgraph-api: the assistant's, the thread's, the config's and the request's metadata."""
+    metadata = {
+        **(assistant.get("metadata") or {}),
+        **((thread or {}).get("metadata") or {}),
+        # A thread records its graph with its first run; a stateless run's throwaway thread doesn't.
+        **({} if temporary else {"graph_id": assistant["graph_id"]}),
+        **((payload.get("config") or {}).get("metadata") or {}),
+        **(payload.get("metadata") or {}),
+    }
+    metadata["assistant_id"] = str(assistant["assistant_id"])  # never the caller's
+    return metadata
+
+
+def run_config(
+    assistant: dict, thread: dict | None, payload: dict, run_id: UUID, thread_id: UUID, metadata: dict, user
+) -> dict:
+    """The run's config as langgraph-api stores it in ``kwargs`` (the worker merges assistant defaults again)."""
+    request = payload.get("config") or {}
+    checkpoint = dict(payload.get("checkpoint") or {})
+    if payload.get("checkpoint_id"):
+        checkpoint["checkpoint_id"] = payload["checkpoint_id"]
+
+    def user_id_in(config: dict | None):
+        return ((config or {}).get("configurable") or {}).get("user_id")
+
+    configurable = {
+        **(request.get("configurable") or {}),
+        **{k: v for k, v in checkpoint.items() if k != "thread_id"},
+        "langgraph_auth_user": user,
+        "langgraph_auth_user_id": user.identity if user else "",
+        "langgraph_auth_permissions": user.permissions if user else [],
+        "langgraph_request_id": str(uuid4()),
+        "run_id": str(run_id),
+        "thread_id": str(thread_id),
+        "graph_id": assistant["graph_id"],
+        "assistant_id": str(assistant["assistant_id"]),
+        "user_id": user_id_in(request)
+        or user_id_in((thread or {}).get("config"))
+        or user_id_in(assistant.get("config"))
+        or (user.identity if user else ""),
+    }
+    return {**(assistant.get("config") or {}), **request, "configurable": configurable, "metadata": metadata}
+
+
 class RunService:
     def __init__(
         self,
@@ -57,29 +102,35 @@ class RunService:
         stream_mode = payload.get("stream_mode") or ["values"]
         if isinstance(stream_mode, str):
             stream_mode = [stream_mode]
+        thread = await self.db.get_thread(thread_id)
+        metadata = run_metadata(assistant, thread, payload, temporary=temporary)
+        user = current_user()
         kwargs = {
             "input": payload.get("input"),
             "command": payload.get("command"),
-            "config": payload.get("config") or {},
-            "context": payload.get("context") or {},
-            "checkpoint": payload.get("checkpoint"),
-            "checkpoint_id": payload.get("checkpoint_id"),
+            "config": run_config(assistant, thread, payload, run_id, thread_id, metadata, user),
+            "context": {**(assistant.get("context") or {}), **(payload.get("context") or {})},
             "stream_mode": stream_mode,
-            "subgraphs": bool(payload.get("stream_subgraphs")),
             "interrupt_before": payload.get("interrupt_before"),
             "interrupt_after": payload.get("interrupt_after"),
-            "durability": payload.get("durability") or "async",
+            "webhook": payload.get("webhook"),
+            "feedback_keys": payload.get("feedback_keys"),
             "temporary": temporary,
+            "subgraphs": bool(payload.get("stream_subgraphs")),
+            "resumable": bool(payload.get("stream_resumable")),
+            "checkpoint_during": payload.get("checkpoint_during", True),
+            # checkpoint_during=false is the older spelling of durability="exit".
+            "durability": payload.get("durability") or ("exit" if payload.get("checkpoint_during") is False else "async"),
             # "v2": started over /threads/{id}/commands, streams protocol events only.
             "protocol": payload.get("protocol") or "v1",
             # The caller, from custom auth; the worker hands it to the graph as langgraph_auth_user.
-            "auth_user": current_user(),
+            "auth_user": user,
         }
         run = await self.db.create_run(
             run_id,
             thread_id,
             assistant["assistant_id"],
-            payload.get("metadata") or {},
+            metadata,
             kwargs,
             strategy,
             graph_id=assistant["graph_id"],
