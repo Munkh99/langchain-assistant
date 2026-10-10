@@ -10,6 +10,8 @@ import os
 import httpx
 from langgraph_sdk import Auth
 
+from langchain_assistant.namespaces import PER_USER, SKILLS_NAMESPACE
+
 auth = Auth()
 
 # The provider's OIDC userinfo endpoint (Keycloak, Auth0, Cognito, Entra ID, Google, ...);
@@ -65,8 +67,23 @@ async def search_assistants(ctx: Auth.types.AuthContext, value: dict):
 
 @auth.on.store
 async def scope_store(ctx: Auth.types.AuthContext, value: Auth.types.on.store.value):
-    """Isolate store data per user by prefixing namespaces with the user's identity."""
+    """Scope store access to the layout in namespaces.py.
+
+    - `('skills', ...)`: organization skills. Everyone may read; only the agent's seed writes.
+    - `(assistant, 'my-skills' | 'memories', ...)`: the caller's own, so the third element is
+      forced to their identity. A client lists its skills with the prefix
+      `[assistant, 'my-skills']` without knowing its identity.
+    - Anything else: prefixed with the caller's identity, so it stays theirs.
+    """
     namespace = tuple(value["namespace"]) if value.get("namespace") else ()
-    if not namespace or namespace[0] != ctx.user.identity:
-        namespace = (ctx.user.identity, *namespace)
-    value["namespace"] = namespace
+    identity = ctx.user.identity
+    if namespace[: len(SKILLS_NAMESPACE)] == SKILLS_NAMESPACE:
+        return ctx.action in ("get", "search", "list_namespaces")
+    if len(namespace) >= 2 and namespace[1] in PER_USER:
+        if len(namespace) >= 3 and namespace[2] != identity:
+            return False
+        value["namespace"] = (*namespace[:2], identity, *namespace[3:])
+        return None
+    if not namespace or namespace[0] != identity:
+        value["namespace"] = (identity, *namespace)
+    return None

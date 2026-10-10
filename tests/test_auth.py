@@ -342,3 +342,18 @@ async def test_project_auth_verifies_bearer_tokens_with_the_provider(monkeypatch
     store_value = {"namespace": ("memories",), "key": "k"}
     await authorizer.authorize(user_, "store", "get", store_value)
     assert store_value["namespace"] == ("u-1", "memories")
+    # organization skills: everyone reads, nobody writes through the API
+    skills_value = {"namespace": ("skills",)}
+    assert await authorizer.authorize(user_, "store", "search", skills_value) is None
+    assert skills_value["namespace"] == ("skills",)
+    for action in ("put", "delete"):
+        with pytest.raises(Auth.exceptions.HTTPException) as err:
+            await authorizer.authorize(user_, "store", action, {"namespace": ("skills",), "key": "/x/SKILL.md"})
+        assert err.value.status_code == 403
+    # per-user skills and memories: the caller's identity is filled in, another user's is refused
+    mine = {"namespace": ("asst", "my-skills")}
+    await authorizer.authorize(user_, "store", "search", mine)
+    assert mine["namespace"] == ("asst", "my-skills", "u-1")
+    with pytest.raises(Auth.exceptions.HTTPException) as err:
+        await authorizer.authorize(user_, "store", "get", {"namespace": ("asst", "memories", "u-2"), "key": "k"})
+    assert err.value.status_code == 403
