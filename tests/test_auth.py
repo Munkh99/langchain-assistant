@@ -431,6 +431,34 @@ async def test_crons_are_private_and_run_as_their_creator(alice, bob, http, db):
 # -- the project's own auth.py (per-caller bearer tokens checked with the provider) ----
 
 
+async def test_a2a_tasks_are_private_to_their_owner(http):
+    a2a = "/a2a/8c7677b4-3ef8-54b0-8846-c6ca0bd4124f"
+
+    async def rpc(who, method, **params):
+        body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+        resp = await http.post(a2a, json=body, headers={**bearer(who), "accept": "application/json"})
+        assert resp.status_code == 200
+        return resp.json()
+
+    def message(text, **extra):
+        return {"message": {"role": "ROLE_USER", "messageId": str(uuid4()), "parts": [{"text": text}], **extra}}
+
+    assert (await http.get(a2a)).status_code == 401  # cards and calls need a token too
+    assert (await http.post(a2a, json={})).status_code == 401
+    task = (await rpc("alice", "SendMessage", **message("hi")))["result"]["task"]
+    ctx = task["contextId"]
+    assert task["status"]["state"] == "TASK_STATE_COMPLETED"
+    assert [t["id"] for t in (await rpc("alice", "ListTasks"))["result"]["tasks"]] == [task["id"]]
+
+    assert (await rpc("bob", "ListTasks"))["result"]["tasks"] == []
+    for method in ("GetTask", "CancelTask"):
+        assert (await rpc("bob", method, id=task["id"]))["error"]["code"] == -32001, method
+    assert (await rpc("bob", "SendMessage", **message("more", taskId=task["id"])))["error"]["code"] == -32001
+    hijack = (await rpc("bob", "SendMessage", **message("mine now", contextId=ctx)))["error"]
+    assert hijack["data"] == {"thread_id": ctx, "error_type": "thread_not_found"}
+    assert (await rpc("alice", "GetTask", id=task["id"]))["result"]["status"]["state"] == "TASK_STATE_COMPLETED"
+
+
 async def test_project_auth_verifies_bearer_tokens_with_the_provider(monkeypatch):
     from pathlib import Path
 

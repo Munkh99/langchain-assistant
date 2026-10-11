@@ -77,6 +77,7 @@ The same applies to `useStream` from `@langchain/langgraph-sdk/react` and to [Ag
 | Runs | background (`/runs`), `/runs/stream`, `/runs/wait`, `/runs/batch`, list, get, delete, cancel one or many (interrupt/rollback), join, join stream. Works on a thread or stateless. `after_seconds`, `webhook`, `on_disconnect`. `/wait` and `/join` send a newline every 5 s while the run executes, so load balancers don't drop long runs. |
 | Crons | create (on a thread or stateless), get, search, count, update, delete. Queue workers start due runs, as the cron's creator. |
 | MCP | `POST /mcp` (Streamable HTTP): each assistant is a tool. Turn off with `http.disable_mcp`. |
+| A2A | `POST /a2a/{assistant_id}` (JSON-RPC, A2A protocol 1.0): `SendMessage`, `SendStreamingMessage`, `GetTask`, `CancelTask`, `ListTasks`, `GetExtendedAgentCard`, plus the v0.x names `message/send`, `message/stream`, `tasks/get`, `tasks/cancel`. Agent cards at `/a2a/{assistant_id}/.well-known/agent-card.json` and `/.well-known/agent-card.json?assistant_id=`. A context is a thread; a task is the run that started it plus its follow-ups and resumes. Turn off with `http.disable_a2a`. Responses match `langgraph dev` exactly, including the `kind` fields, so with a2a-sdk use the v0.3 transport (`a2a.compat.v0_3.jsonrpc_transport.CompatJsonRpcTransport`); its default v1 client can't parse them, against the official server either. |
 | Streaming (legacy runs API) | `values`, `updates`, `messages-tuple`, `messages` (legacy), `custom`, `debug`, `tasks`, `checkpoints`, `events`, subgraphs. Clients can reconnect with `Last-Event-ID`. |
 | Event streaming protocol (what `useStream` in `@langchain/react` ≥ 1.0 uses) | `POST /threads/{id}/stream/events` (SSE with channel/namespace filters, `since` resume) and `POST /threads/{id}/commands` (`run.start`, `input.respond`). Channels: `values`, `messages` (content blocks), `tools`, `lifecycle`, `input`, `checkpoints`, `updates`, `custom`. |
 | Human-in-the-loop | `interrupt()` + `Command(resume=...)`, `interrupt_before`/`interrupt_after` |
@@ -128,12 +129,12 @@ Set in `langgraph.json`, as on [LangSmith Deployment](https://docs.langchain.com
 Besides `graphs`, `env`, `auth`, `checkpointer.ttl` and `store` (`index`, `ttl`), the server reads:
 
 - `http.configurable_headers`: `{"includes": ["x-*"], "excludes": [...]}`. Request headers matching it are copied into the run's `config["configurable"]`. Without it, none are (only `langsmith-trace`, so traces nest). Credentials never are.
-- `http.disable_mcp`, `http.disable_webhooks`.
+- `http.disable_mcp`, `http.disable_a2a`, `http.disable_webhooks`.
 - `webhooks`: `url` policy (`allowed_domains`, `allowed_ports`, `require_https`, `disable_loopback` (default true), `disable_private_ips`, `max_url_length`), `headers` sent with every call, `allowed_fields`. Cloud metadata endpoints, link-local and reserved ranges and `*.svc.cluster.local` are always refused.
 
 ### Not supported (yet)
 
-- The `/a2a` endpoint.
+- A2A push notifications and the A2UI extension (both off by default on the official server too).
 - The WebSocket transport for event streaming (the default SSE transport works), and the `agent.getTree` / `state.*` / `input.inject` commands.
 - Autoscaling. Scale manually with `--scale`; on Kubernetes, scale `queue` on pending runs yourself.
 - LangSmith Studio's deployment view. Studio still works against `langgraph dev`, and LangSmith tracing works from the server when you set `LANGSMITH_API_KEY` and `LANGSMITH_TRACING=true`.
@@ -159,6 +160,9 @@ Besides `graphs`, `env`, `auth`, `checkpointer.ttl` and `store` (`index`, `ttl`)
 | `BG_JOB_TIMEOUT_SECS` | `86400` | Longest a run may execute; then its status is `timeout` |
 | `CRON_SCHEDULER_SLEEP_TIME` | `5` | How often queue workers look for due crons, in seconds |
 | `DB_POOL_MAX_SIZE` | `20` | Postgres pool size |
+| `LANGGRAPH_API_URL` | unset | Public base URL of the server. A2A agent cards use it (unset: the URL the client called); graphs and webhooks get it as `langgraph_api_url`. Set it when a proxy in front changes the host or scheme |
+| `A2A_ALLOWED_TOOL_CALL_RESULTS` | all | Comma-separated tool names whose results A2A history and streams may show |
+| `DEFAULT_A2A_ASSISTANT_ID` | none | Assistant served at `/.well-known/agent-card.json` without `?assistant_id=` |
 
 ## Layout
 

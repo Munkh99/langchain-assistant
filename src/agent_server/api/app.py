@@ -30,7 +30,7 @@ from ..queue.worker import QueueWorker
 from ..storage.db import Database
 from ..storage.redis import create_redis
 from ..storage.streams import RunEvents, ThreadEvents
-from . import agent_protocol, assistants, crons, mcp, metrics, runs, store, streaming, threads
+from . import a2a, agent_protocol, assistants, crons, mcp, metrics, runs, store, streaming, threads
 from ..wire.headers import request_headers
 from .common import JSON, VERSION, server, system_assistant_id
 from .run_service import RunConflict, RunService
@@ -246,5 +246,5 @@ async def info():
 # -- routers ------------------------------------------------------------------
 # Registered in this order on purpose: it is the order routes were matched in.
 
-for module in (assistants, threads, runs, crons, streaming, agent_protocol, store, metrics, mcp):
+for module in (assistants, threads, runs, crons, streaming, agent_protocol, store, metrics, mcp, a2a):
     app.include_router(module.router)

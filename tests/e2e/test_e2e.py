@@ -268,6 +268,41 @@ async def test_cancel_through_either_api_reaches_the_worker():
         assert run_row(run["run_id"])["status"] == "interrupted"
 
 
+async def test_a2a_tasks_across_replicas():
+    a2a = "/a2a/8c7677b4-3ef8-54b0-8846-c6ca0bd4124f"  # the default assistant of graph "t"
+
+    async def rpc(url, method, **params):
+        async with http(url) as h:
+            body = {"jsonrpc": "2.0", "id": 1, "method": method, "params": params}
+            return (await h.post(a2a, json=body, headers={"accept": "application/json"})).json()
+
+    def message(text):
+        return {"role": "ROLE_USER", "messageId": f"m-{time.time_ns()}", "parts": [{"text": text}]}
+
+    task = (await rpc(API1, "SendMessage", message=message("hi")))["result"]["task"]
+    assert task["artifacts"][0]["parts"] == [{"kind": "text", "text": "PONG from the fake model"}]
+    got = (await rpc(API2, "GetTask", id=task["id"]))["result"]
+    assert got["status"]["state"] == "TASK_STATE_COMPLETED" and len(got["history"]) == 2
+
+    async with http(LB) as h:  # streamed from whichever worker runs it
+        body = {"jsonrpc": "2.0", "id": 1, "method": "SendStreamingMessage", "params": {"message": message("hi")}}
+        async with h.stream("POST", a2a, json=body, headers={"accept": "text/event-stream"}) as resp:
+            events = [json.loads(line[6:])["result"] async for line in resp.aiter_lines() if line.startswith("data: ")]
+    assert events[-1]["status"]["state"] == "TASK_STATE_COMPLETED" and events[-1]["final"] is True
+
+    slow = asyncio.ensure_future(rpc(API1, "SendMessage", message=message("SLOW")))  # blocks until the run ends
+
+    async def working():
+        tasks = (await rpc(API2, "ListTasks", status="TASK_STATE_WORKING"))["result"]["tasks"]
+        return tasks[0]["id"] if tasks else None
+
+    slow_id = await wait_until(working)
+    canceled = (await rpc(API2, "CancelTask", id=slow_id))["result"]
+    assert canceled["status"]["state"] == "TASK_STATE_CANCELED"
+    await slow
+    assert (await rpc(LB, "GetTask", id=slow_id))["result"]["status"]["state"] == "TASK_STATE_CANCELED"
+
+
 async def test_redis_restart_mid_run():
     c = client()
     thread_id = (await c.threads.create())["thread_id"]
