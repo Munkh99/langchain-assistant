@@ -19,10 +19,7 @@ USER_SKILLS_ROUTE = "/my-skills/"
 SKILLS_SOURCES = [(SKILLS_ROUTE, "Organization"), (USER_SKILLS_ROUTE, "Personal")]
 
 SYSTEM_PROMPT = """U are a helpful assistant
-
-Files under `/memories/` and `/my-skills/` are kept across conversations with this user; everything else lasts for this conversation only.
-
-A message wrapped in `<skill name="..." path="...">` is a skill the user picked: it already holds that skill's full SKILL.md, so follow it directly and do not read that file again."""
+"""
 
 
 @tool
