@@ -6,5 +6,8 @@
     "langchain_assistant": "./src/langchain_assistant/agent.py:make_graph"
   },
   "env": ".env",
-  "python_version": "3.12"
+  "python_version": "3.12",
+  "http": {
+    "app": "./src/langchain_assistant/webapp.py:app"
+  }
 }

@@ -2,15 +2,15 @@
 
 import json
 import os
+from functools import cache
 
 from google.oauth2 import service_account
 from langchain_google_genai import ChatGoogleGenerativeAI
 
 _SCOPES = ["https://www.googleapis.com/auth/cloud-platform"]
 
-_model = None
 
-
+@cache
 def _credentials():
     """Service account from GOOGLE_SERVICE_ACCOUNT_JSON (JSON content, for deployment)
     or GOOGLE_SERVICE_ACCOUNT_JSON_PATH (file path, for local dev)."""
@@ -26,22 +26,24 @@ def _credentials():
     )
 
 
-def get_model_gemini():
-    """Create the Gemini chat model once so all runs share one HTTP connection pool."""
-    global _model
-    if _model is None:
-        credentials = _credentials()
-        _model = ChatGoogleGenerativeAI(
-            model=os.getenv("GEMINI_MODEL", "gemini-3.6-flash"),
-            vertexai=True,
-            project=os.getenv("GOOGLE_CLOUD_PROJECT", credentials.project_id),
-            location=os.getenv("GEMINI_LOCATION", "global"),
-            credentials=credentials,
-            # Thinking depth: low, medium or high (some models also accept minimal).
-            thinking_level=os.getenv("GEMINI_THINKING_LEVEL", "low"),
-            # Return thought summaries as {"type": "reasoning"} blocks so the UI can show them.
-            include_thoughts=True,
-            output_version="v1",
-            max_output_tokens=int(os.getenv("GEMINI_MAX_TOKENS", "16384")),
-        )
-    return _model
+@cache
+def get_model_gemini(model: str) -> ChatGoogleGenerativeAI:
+    """One client per Gemini model, created once so all runs share its HTTP connection pool.
+
+    The user's thinking level is sent with each call (see ModelSelectionMiddleware), so it
+    doesn't need a client of its own.
+    """
+    credentials = _credentials()
+    return ChatGoogleGenerativeAI(
+        model=model,
+        vertexai=True,
+        project=os.getenv("GOOGLE_CLOUD_PROJECT", credentials.project_id),
+        location=os.getenv("GEMINI_LOCATION", "global"),
+        credentials=credentials,
+        # Default thinking depth (low, medium or high) for calls that don't set their own.
+        thinking_level=os.getenv("GEMINI_THINKING_LEVEL", "low"),
+        # Return thought summaries as {"type": "reasoning"} blocks so the UI can show them.
+        include_thoughts=True,
+        output_version="v1",
+        max_output_tokens=int(os.getenv("GEMINI_MAX_TOKENS", "16384")),
+    )

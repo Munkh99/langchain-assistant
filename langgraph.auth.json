@@ -9,5 +9,8 @@
   "python_version": "3.12",
   "auth": {
     "path": "./src/langchain_assistant/auth.py:auth"
+  },
+  "http": {
+    "app": "./src/langchain_assistant/webapp.py:app"
   }
 }
